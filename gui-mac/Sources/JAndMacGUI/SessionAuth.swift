@@ -22,11 +22,19 @@ struct GuiAuthTimeouts: Equatable {
 struct SessionToken: Equatable {
     private(set) var bytes: [UInt8]
 
+    /// Lowercase 64-char hex. The scratch ASCII buffer is scrubbed; the returned Swift String
+    /// storage is immutable and cannot be reliably wiped (see `writeLine` for the write path).
     var hex: String {
-        var out = ""
-        out.reserveCapacity(bytes.count * 2)
-        for b in bytes { out += String(format: "%02x", b) }
-        return out
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var ascii = [UInt8](repeating: 0, count: bytes.count * 2)
+        for (i, b) in bytes.enumerated() {
+            ascii[i * 2] = digits[Int(b >> 4)]
+            ascii[i * 2 + 1] = digits[Int(b & 0x0F)]
+        }
+        defer {
+            for i in ascii.indices { ascii[i] = 0 }
+        }
+        return String(decoding: ascii, as: UTF8.self)
     }
 
     /// Overwrites this value's live buffer and releases it. Copies already made elsewhere

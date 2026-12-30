@@ -131,9 +131,13 @@ final class HostProcess {
 
     /// Writes one newline-terminated Token/control line to the Host stdin pipe.
     /// Returns false on closed stdin / broken pipe (EPIPE); never raises SIGPIPE.
+    /// The transient UTF-8 byte buffer (including the Token line) is zeroed after the write;
+    /// Swift String copies passed in by callers are immutable and outside this scrub scope.
     @discardableResult
     func writeLine(_ line: String) -> Bool {
-        guard let data = (line + "\n").data(using: .utf8) else { return false }
+        guard var data = line.data(using: .utf8) else { return false }
+        data.append(0x0A)
+        defer { for i in data.indices { data[i] = 0 } }
         stdinLock.lock(); defer { stdinLock.unlock() }
         guard !stdinClosed, let handle = stdinHandle else { return false }
         let fd = handle.fileDescriptor

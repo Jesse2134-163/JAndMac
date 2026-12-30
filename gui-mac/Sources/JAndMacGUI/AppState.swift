@@ -538,8 +538,8 @@ final class AppState: ObservableObject {
     /// of DELIVERING_TOKEN (or the attempt is cancelled/failed). The 10 s timeout itself is
     /// enforced by `auth.tick` on the auth timer.
     private func waitForTokenDelivery(attempt: Int) -> Bool {
-        let deadline = Date().addingTimeInterval(GuiAuthTimeouts.frozen.tokenDeliveryTimeout + 0.5)
-        while Date() < deadline {
+        let deadline = now() + GuiAuthTimeouts.frozen.tokenDeliveryTimeout
+        while now() < deadline {
             if !isCurrent(attempt) { return false }
             switch auth.currentState {
             case .deliveringToken, .startingHost:
