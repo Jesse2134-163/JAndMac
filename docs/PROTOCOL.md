@@ -3,7 +3,8 @@
 **状态：** V1 目标规范（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
 **对应代码基线：** Git `main` 提交 `35ae202`（审查时工作区干净）  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
-**测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)
+**测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
+**M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）
 
 > **实现状态说明（重要）**
 >
@@ -130,14 +131,14 @@ u8  token[32]      Token 原始字节（不得为可打印日志而编码进协�
 - 载荷长度：method=1 时精确为 `1 + 2 + 32 = 35` 字节。
 - 规则：
   1. Android 建立 TCP 连接后**必须首先发送 `AUTH`**，之后才允许发送任何其他消息。
-  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。认证阶段使用 5 秒 AUTH 超时；认证成功后的连接读超时沿用 §6.3 的 3 秒。**认证超时/认证完成前连接关闭是否计入 Token 失败次数，现有文档未定义，列为 M5-007 待实现设计决策；不得因超时直接绕过 3 次失败限制。**
+  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。认证阶段使用 5 秒 AUTH 超时；认证成功后的连接读超时沿用 §6.3 的 3 秒。**M5-007A 决策（待人工审核）：认证超时与认证完成前连接关闭均不计入 Token 失败次数，且 `failureCount` 跨连接单调不重置；合法格式的错 Token 在读取解析瞬间即计次，因此不得通过反复超时或断开绕过 3 次失败限制。**详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4。
   3. Host 使用常数时间比较校验 token；`AUTH` 成功前**不得**创建/修改虚拟显示器、启动采集或编码、接受 `TOUCH`/`RESIZE`/`HELLO` 等任何有副作用的操作。**认证失败不得触发旧协议降级或任何绕过认证的路径。**
   4. **失败计数：** 每个 Token 最多允许 **3 次认证尝试**（至多 3 次认证失败）。Host 对已处于 `Delivered`/`Authenticating` 的 Token 比较一个格式合法的 `AUTH`（`method=1`、`tokenLength=32`）且 token 不匹配时，计 1 次认证失败。认证失败后 Host 发送 `ERROR(0x0002 AUTH_FAILED)` 并关闭**当前 TCP 连接**，但**不立即使 Token 失效**；失败次数由 Host 在内存中跨 TCP 连接累计，重新连接不会清零。第 **3 次**认证失败后 Token **立即作废（Invalidated）**，后续即使发送正确 Token 也以 `AUTH_FAILED` 拒绝（不再计入失败次数，状态保持 `Invalidated`），必须由 GUI 生成新 Token。畸形 `AUTH` 按协议错误（`MALFORMED_MESSAGE`）拒绝，不计入失败次数。
   5. **并发认证：** 同一个 Token 同一时间只允许一个尚未完成认证的 TCP 连接。已有连接处于 `Authenticating` 时，Host 必须拒绝其他并发认证连接（可直接拒绝认证期间到达的新连接，无需等待其发送 `AUTH`）：发送 `ERROR(0x0004 AUTH_IN_PROGRESS)` 并关闭，**不计入该 Token 的失败次数**，不改变 Token 状态，也不影响正在进行的那次认证。并发拒绝不得被用来绕过 3 次失败限制（被拒绝的连接不获得认证尝试）。Token 已 `Authenticated` 后，其他连接不得再次使用该 Token：以 `AUTH_FAILED` 拒绝并关闭，不改变 Token 状态。
   6. **认证成功与消费：** `AUTH` 校验成功后 Token 立即标记为已消费（`Authenticated`）并绑定到该成功的 TCP 连接；其他 TCP 连接不得再次使用同一 Token（以 `AUTH_FAILED` 拒绝并关闭该连接，不改变 Token 状态，也不影响已绑定连接）。认证成功后的连接正常断开、Host 停止、GUI 停止或会话结束时，Token 立即失效（`Invalidated`），后续重连必须由 GUI 生成并安全下发新 Token。**认证失败导致 TCP 关闭与认证成功后的连接断开是两种情况：前者在未达到 3 次前不使 Token 失效，后者立即使已消费的 Token 失效。**
   7. **生成与交付：** Token 为 GUI 生成的 32 字节（256 bit）随机凭据，采用 CSPRNG；这里“会话”指单个 Token 从生成到失效的生命周期，GUI 一次投屏会话中的每次（重）连接都必须生成新 Token，同一时刻至多一个有效 Token；GUI 生成新 Token 时旧 Token 立即失效。仅当 Host 已载入 Token 且 Android 已明确确认读取/取得该 Token 后才进入 `Delivered`；`adb push` 成功不等于 Android 已读取。Android 在确认取得 Token 前不得发起认证连接。
-  8. **Android 断线重连：** Android 检测到已建立的 TCP 连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 状态等待 GUI 下发新 Token。GUI 生成新的随机 Token 并按安全方式交付，收到 Android 明确的读取确认后才允许 Android 发起新的 TCP 连接；新连接必须重新执行 `AUTH`。交付或重新连接超时后 Android 进入 `Error` 并显示明确错误；具体超时阈值和读取确认机制尚未实现/定义，列为 M5-007 待实现设计决策。等待新 Token 期间不得发起 TCP 连接；持有新 Token 后可使用现有 1 秒重连节奏发起新的认证连接。不得复用已经消费或失效的 Token。
-  9. **Token 有效期：** 除 5 秒 `AUTH` 超时、最多 3 次失败、认证成功后断开/停止/会话结束导致的失效，以及 GUI 生成新 Token 替换旧 Token 外，当前文档**未定义**独立的 Token 绝对有效期（TTL）；是否增加以及超时阈值由 M5-007 待实现设计决策，不在本规范中擅自设定。
+  8. **Android 断线重连：** Android 检测到已建立的 TCP 连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 状态等待 GUI 下发新 Token。GUI 生成新的随机 Token 并按安全方式交付，收到 Android 明确的读取确认后才允许 Android 发起新的 TCP 连接；新连接必须重新执行 `AUTH`。交付或重新连接超时后 Android 进入 `Error` 并显示明确错误。**M5-007A 决策（待人工审核）：交付超时 10 秒；GUI→Host 经继承 stdin 管道，GUI→Android 经 0600 临时文件 + `adb push` 到应用专属外部目录，Android 读删后写非敏感 `sessionID` ack，GUI 校验 ack 后向 Host 发 `DELIVERED` 控制行**；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §5。等待新 Token 期间不得发起 TCP 连接；持有新 Token 后可使用现有 1 秒重连节奏发起新的认证连接。不得复用已经消费或失效的 Token。
+  9. **Token 有效期：** **M5-007A 决策（待人工审核）：增加绝对 TTL 30 秒**，从 `Created`（GUI 生成 / Host 载入）起算，仅约束未消费状态（`Created/Delivered/Authenticating`），`Authenticated` 后立即停止计时；到期即 `Invalidated` 并输出 `AUTH_TOKEN_EXPIRED`。该 TTL 不改变线格式、不缩短已认证连接的 10 秒虚拟显示器宽限；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4 决策 5。
   10. Token 不得写入普通日志、错误消息（`ERROR` 的文本不得回显 token）、`ps` 可见的普通命令行参数、不受限制的环境变量或持久化配置。
 - Token 的安全传递方式、读取确认与引导流程见 `docs/ARCHITECTURE.md` §6.3；此处只规定线上格式与生命周期规则。
 - 不要求 `AUTH` 的独立成功 ACK：认证成功后 Android 直接发送 `HELLO`；Host 若拒绝则发 `ERROR` 并关闭。
@@ -148,7 +149,7 @@ u8  token[32]      Token 原始字节（不得为可打印日志而编码进协�
 |---|---|---|
 | `Created` | GUI 已在内存中生成 32 字节随机 Token，尚未完成交付 | 安全交付并经 Host/Android 确认 → `Delivered`；生成新 Token 或会话终止 → `Invalidated` |
 | `Delivered` | Host 已载入且 Android 已明确确认读取/取得 Token，可供唯一认证连接使用 | 分配唯一认证连接 → `Authenticating`；被新 Token 替换/会话终止/Host 停止 → `Invalidated` |
-| `Authenticating` | 该 Token 正被唯一一个 TCP 连接用于认证（≤ 5 秒） | 校验成功 → `Authenticated`；失败且累计失败 < 3 → `Delivered`（保留失败计数、关闭该 TCP）；第 3 次失败 → `Invalidated`；超时/未完成认证即断开 → `Delivered`（失败计数处理待 M5-007 决策）；被新 Token 替换/会话终止 → `Invalidated` |
+| `Authenticating` | 该 Token 正被唯一一个 TCP 连接用于认证（≤ 5 秒） | 校验成功 → `Authenticated`；失败且累计失败 < 3 → `Delivered`（保留失败计数、关闭该 TCP）；第 3 次失败 → `Invalidated`；超时/未完成认证即断开 → `Delivered`（不计入失败次数、计数不重置，M5-007A §4）；被新 Token 替换/会话终止 → `Invalidated` |
 | `Authenticated` | Token 已消费并绑定到认证成功的 TCP 连接，不可被其他连接复用 | 连接断开/Host 停止/GUI 停止/会话结束/GUI 生成新 Token → `Invalidated` |
 | `Invalidated` | Token 已失效（终态），任何 `AUTH` 均以 `AUTH_FAILED` 拒绝 | 无（只能由 GUI 生成新 Token） |
 
@@ -157,14 +158,14 @@ Created ──交付并确认──> Delivered ──唯一认证连接──> A
                            ▲                          │  ├─成功→ Authenticated ──断开/停止/结束──> Invalidated
                            │                          │  ├─失败且计数<3（关闭TCP，保留计数）───────┘
                            └──────────────────────────┘  └─第3次失败──────────────────────────────> Invalidated
-Delivered / Authenticating ──超时或认证完成前断开──> Delivered（失败计数处理待 M5-007；实际通常由新 Token 替换）
+Delivered / Authenticating ──超时或认证完成前断开──> Delivered（不计入失败次数、计数不重置；实际通常由新 Token 替换）
 Delivered / Authenticating / Created ──GUI 生成新 Token / 会话终止 / Host 停止──> Invalidated
 Authenticated ──连接断开 / Host 停止 / GUI 停止 / 会话结束 / GUI 生成新 Token──> Invalidated
 并发连接 ──拒绝（ERROR AUTH_IN_PROGRESS + 关闭）──> Token 状态与失败计数不变
 ```
 
 - 状态与失败计数仅保存在 GUI/Host 内存中，不持久化；`Invalidated` 后记录可丢弃。
-- Token 有效期（绝对 TTL）、交付/重连超时阈值，以及认证超时是否计入失败次数，均属于 M5-007 待实现设计决策；在决定前不得以未经评审的额外机制替代上述规则。
+- Token 绝对 TTL（30 秒）、交付超时（10 秒）、认证超时/认证完成前断开是否计次（均不计入，但计数不重置）以及安全交付确认机制，已由 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` 冻结为待人工审核的实现决策；上述线格式与已确认规则不变。
 
 ### 5.3 `CONFIG`（`0x81`，H→A）【已实现：v1/v2/v3；V1 正式基线：v3】
 

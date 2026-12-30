@@ -2,7 +2,8 @@
 
 **状态：** V1 目标测试向量（M0-004 文档同步；**尚无自动化测试代码**）  
 **协议规范：** [`docs/PROTOCOL.md`](PROTOCOL.md)  
-**决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)
+**决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)  
+**实现设计与测试覆盖矩阵：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（§9 覆盖矩阵 T-01–T-22）
 
 > 说明：
 > - 所有十六进制字节按线上顺序书写，多字节整数为大端。
@@ -166,7 +167,7 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 | O2 | 未认证连接发 `TOUCH` | `03 00 00 00 07 00 00 01 80 00 40 00` | `ERROR(AUTH_REQUIRED)` 并断开；不得注入鼠标 |
 | O3 | `AUTH` 后未发 `HELLO` 直接发 `RESIZE`/`TOUCH` | `02 ...` / `03 ...` | 拒绝（`UNEXPECTED_MESSAGE 0x0012`）并清理 |
 | O4 | 流未建立（未收到 `CONFIG`）即发 `TOUCH` | `03 ...` | V1 拒绝并报错（不得注入） |
-| O5 | 连接后 5 秒内未完成 `AUTH` | （无消息） | `ERROR(AUTH_TIMEOUT 0x0003)` 并断开；是否计入 Token 失败次数待 M5-007 设计决策，且不得绕过 3 次失败限制 |
+| O5 | 连接后 5 秒内未完成 `AUTH` | （无消息） | `ERROR(AUTH_TIMEOUT 0x0003)` 并断开；M5-007A 决策（待审核）：不计入 Token 失败次数，但 `failureCount` 跨连接单调不重置，不得绕过 3 次失败限制 |
 | O6 | 同一 Token 在 3 个先后 TCP 连接上提交错误 `AUTH`（失败次数跨 TCP 连接累计） | 错误 token 的 `AUTH`（每次失败后 Host 关闭当前 TCP，客户端重新连接再试）×3 | 前 2 次各返回 `ERROR(AUTH_FAILED 0x0002)` 并只关闭当前连接，Token 保持 `Delivered`、失败次数保留并累计（重新连接不清零）；第 3 次返回 `ERROR(AUTH_FAILED)` + 关闭，Token 立即作废（`Invalidated`），后续即使正确 token 也拒绝，需 GUI 重新下发 |
 | O7 | 认证成功后连接断开，重连复用已消费的旧 Token | 旧 token 的 `AUTH`（认证已成功过，断线后重连） | 认证成功后的断开使旧 Token 立即失效；重连提交旧 token 返回 `ERROR(AUTH_FAILED)` 并关闭，不得用旧 token 建立会话，需 GUI 新 Token 并重新 `AUTH` |
 | O8 | 重复 `HELLO`（流已建立后） | `01 ...` | `ERROR(UNEXPECTED_MESSAGE)` 并断开/清理（不重复建屏） |

@@ -173,7 +173,7 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 
 - 每次 GUI 投屏会话生成新的 32 字节（256 bit）随机 token（CSPRNG）；Token 生命周期状态（`Created / Delivered / Authenticating / Authenticated / Invalidated`）与转换以 `docs/PROTOCOL.md` §5.2、§5.2.1 为准。
 - 认证成功前 Host 不得调用任何会产生副作用的 `Session` 逻辑（建屏、采集、编码、输入）；**认证成功后** Token 才被消费（`Authenticated`）并绑定到该 TCP 连接，其他连接不可复用。
-- 5 秒认证超时；每个 Token 最多允许 3 次认证尝试，常数时间比较；**认证失败**时 Host 发送 `ERROR(AUTH_FAILED)` 并关闭当前 TCP 连接，但**不立即使 Token 失效**，失败次数由 Host 在内存中跨 TCP 连接累计（重连清零不允许），第 3 次失败立即作废（`Invalidated`），需 GUI 生成新 Token；**认证成功后的**连接断开、Host 停止、GUI 停止或会话结束立即使 Token 失效。畸形 `AUTH` 按协议错误拒绝、不计失败；认证超时/认证完成前断开是否计入失败次数待 M5-007 设计决策；认证失败不得触发旧协议降级或绕过认证。
+- 5 秒认证超时；每个 Token 最多允许 3 次认证尝试，常数时间比较；**认证失败**时 Host 发送 `ERROR(AUTH_FAILED)` 并关闭当前 TCP 连接，但**不立即使 Token 失效**，失败次数由 Host 在内存中跨 TCP 连接累计（重连清零不允许），第 3 次失败立即作废（`Invalidated`），需 GUI 生成新 Token；**认证成功后的**连接断开、Host 停止、GUI 停止或会话结束立即使 Token 失效。畸形 `AUTH` 按协议错误拒绝、不计失败；M5-007A 决策（待人工审核）：认证超时/认证完成前断开均不计入失败次数，但 `failureCount` 单调不重置，且未消费 Token 绝对 TTL 30s；认证失败不得触发旧协议降级或绕过认证。
 - 同一个 Token 同一时间只允许一个未完成认证的连接；认证进行中到达的其他连接以 `ERROR(AUTH_IN_PROGRESS)` 拒绝并关闭，**不计入失败次数**，不改变 Token 状态；并发连接不能绕过 3 次失败限制。
 - Token 不进入普通日志、错误消息、`ps` 可见的普通命令行参数、不受限制的环境变量或持久化配置；Android 断线或认证失败后立即停止使用旧 Token，进入 `Reconnecting` 等待 GUI 生成并安全下发新 Token，确认取得后才能发起新的 `AUTH` 连接；交付或重连超时进入 `Error` 并显示明确错误。
 - USB token 认证只解决 V1 USB 回环控制面授权，不等于 Wi-Fi 安全；Wi-Fi（M6/V1.5）仍需独立的配对、密钥交换、加密与完整性保护。
@@ -181,6 +181,8 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 ### 6.3 Token 引导流程设计（【V1 目标】，实现前需验证）
 
 > 本小节是对“不得未经分析直接把 Token 暴露在普通命令行参数或日志中”的设计回应；具体实现方式可在 M5-007 中按同等或更强安全性调整，但不得降低要求。
+>
+> **M5-007A 设计冻结（待人工审核）：** 本小节引导流程已细化为可直接实现的方案，完整状态机、时序与测试矩阵见 [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)。要点：GUI→Host 使用继承 stdin 管道（首行 Token，后续 `DELIVERED`/`INVALIDATE` 控制行）；GUI→Android 使用 0600 临时文件 + `adb push` 到应用专属外部目录；Android 读删后写仅含非敏感 `sessionID` 的 ack 文件；GUI 轮询并校验 ack 后删除 ack、向 Host 发 `DELIVERED`；AUTH 超时与认证前断开不计失败次数但计数不重置，新增绝对 TTL 30s 与交付超时 10s；认证槽唯一，并发连接由 RejectOnly 返回 `ERROR(AUTH_IN_PROGRESS)`，已消费/失效 Token 由 RejectOnly 返回 `ERROR(AUTH_FAILED)`。
 
 **威胁模型（V1 USB）：**
 
@@ -190,11 +192,11 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 **引导流程（GUI 协调）：**
 
 1. **生成**：GUI 在每次“开始投屏”时生成 32 字节随机 token（`SecRandomCopyBytes` 等 CSPRNG），只在内存中保存。
-2. **GUI → Host**：Host 由 GUI 作为子进程启动。token 通过**继承管道（如 Host 标准输入首行）或等效的本地受限 IPC** 交给 Host；Host 读入内存后清零缓冲，**不通过**普通命令行参数（`--token` 禁止）或普通环境变量传递，避免出现在 `ps`/日志中。独立运行 `jandmac run` 调试时也必须使用 stdin 或权限 `0600` 的临时文件/受限 fd，具体方式在实现任务中确定并记录。
-3. **GUI → Android**：GUI 将 token 写入本地 `0600` 临时文件，通过 `adb push` 放入应用专属外部目录（如 `/sdcard/Android/data/dev.jandmac/files/.session-token`），随后删除本地临时文件；Android 启动读取后立即删除远端文件，仅保留在内存中。**不**使用 `am start --es token ...` 等把 token 放进命令行/Intent 文本的方式，不打印 token，不写 logcat。Android 11+ 对应用专属外部目录的访问限制阻止其他普通应用读取；实现任务需在目标设备上验证该目录可被 `adb push` 写入、应用可读取并删除以及备份/卸载清理行为。**`adb push` 成功不等于 Android 已读取并取得 Token**：必须有明确的交付/读取确认机制（例如 Android 读取并删除远端文件后，经独立控制/结果通道向 GUI 返回确认；具体确认通道、确认格式与超时阈值尚未实现，列为 M5-007 待实现设计决策）。Android 确认取得后，该 Token 才允许进入 `Delivered` 并可发起认证连接；确认前不得连接，GUI/Host 不得将其视为已交付。
+2. **GUI → Host**：Host 由 GUI 作为子进程启动。token 通过**继承管道（如 Host 标准输入首行）或等效的本地受限 IPC** 交给 Host；Host 读入内存后清零缓冲，**不通过**普通命令行参数（`--token` 禁止）或普通环境变量传递，避免出现在 `ps`/日志中。M5-007A 决策：GUI 使用继承 stdin 管道首行（后续 `DELIVERED`/`INVALIDATE` 控制行）；独立运行 `jandmac run` 调试时同样从 stdin 读取 Token，禁止 `--token` 与普通环境变量。
+3. **GUI → Android**：GUI 将 token 写入本地 `0600` 临时文件，通过 `adb push` 放入应用专属外部目录（如 `/sdcard/Android/data/dev.jandmac/files/.session-token`），随后删除本地临时文件；Android 启动读取后立即删除远端文件，仅保留在内存中。**不**使用 `am start --es token ...` 等把 token 放进命令行/Intent 文本的方式，不打印 token，不写 logcat。Android 11+ 对应用专属外部目录的访问限制阻止其他普通应用读取；实现任务需在目标设备上验证该目录可被 `adb push` 写入、应用可读取并删除以及备份/卸载清理行为。**`adb push` 成功不等于 Android 已读取并取得 Token**：必须有明确的交付/读取确认机制（M5-007A 决策：Android 读取并删除远端文件后写仅含非敏感 `sessionID` 的 ack 文件，GUI 经 `adb shell cat` 校验匹配后删除 ack 并向 Host stdin 发 `DELIVERED`，交付超时 10s；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §5）。Android 确认取得后，该 Token 才允许进入 `Delivered` 并可发起认证连接；确认前不得连接，GUI/Host 不得将其视为已交付。
 4. **认证**：Android 仅使用已确认取得（`Delivered`）且在 Host 已载入的 Token 发起 TCP 连接，连接后首先发送 `AUTH`（`docs/PROTOCOL.md` §5.2）；Host 比较通过后 Token 立即消费（`Authenticated`）并绑定该连接，之后才允许 `HELLO` 及后续流程。认证失败（`ERROR(AUTH_FAILED)` + 关闭当前连接）后 Token 在累计失败未达 3 次前保持有效但 Android 不得继续使用，失败次数由 Host 跨 TCP 连接累计；第 3 次失败 Token 作废。
-5. **失效与重连**：认证成功后的连接断开、Host 停止、GUI 停止、会话结束，或 GUI 生成新 Token 时，旧 Token 立即失效（`Invalidated`）。**认证失败关闭当前 TCP 连接与认证成功后的连接断开是两种情况**：前者在累计失败 < 3 次时不使 Token 失效，后者立即使 Token 失效。Android 检测到已建立的连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 等待 GUI 下发新 Token；GUI 检测到会话断开或认证失败后生成新的随机 Token（同时使旧 Token 失效）并按同一安全方式交付，Android 明确确认读取/取得新 Token 后才允许发起新的 TCP 连接，新连接必须重新执行 `AUTH`。Token 交付或重新连接超时后，Android 进入 `Error` 并显示明确错误（具体超时阈值待 M5-007 设计决策）。现有 1 s 重连间隔、Host 10 s 虚拟屏宽限与 `ensureOnline` 保留：等待新 Token 期间 Android 不得发起 TCP 连接；持有已确认的新 Token 后可按 1 s 节奏重连；宽限期内未完成新 Token 交付与认证则按既有逻辑到期销毁虚拟显示器。该重连补发、交付确认与宽限期的配合需在 M5-007/M5-008 真机验证后确定最终实现，不得复用已消费或已失效的 Token。
-6. **ADB push 成功不等于取得**：GUI 必须在收到 Android 明确的读取/取得确认后才把 Token 视为 `Delivered` 并允许连接；若确认超时，Android 保持 `Reconnecting` 或进入 `Error`，由 GUI 重新生成并交付新 Token（旧 Token 随之失效）。
+5. **失效与重连**：认证成功后的连接断开、Host 停止、GUI 停止、会话结束，或 GUI 生成新 Token 时，旧 Token 立即失效（`Invalidated`）。**认证失败关闭当前 TCP 连接与认证成功后的连接断开是两种情况**：前者在累计失败 < 3 次时不使 Token 失效，后者立即使 Token 失效。Android 检测到已建立的连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 等待 GUI 下发新 Token；GUI 检测到会话断开或认证失败后生成新的随机 Token（同时使旧 Token 失效）并按同一安全方式交付，Android 明确确认读取/取得新 Token 后才允许发起新的 TCP 连接，新连接必须重新执行 `AUTH`。Token 交付或重新连接超时后，Android 进入 `Error` 并显示明确错误（M5-007A 决策：交付超时 10s、未消费 Token TTL 30s、Android 等待新 Token 30s 后进入 `Error`，详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §3.4/§4）。现有 1 s 重连间隔、Host 10 s 虚拟屏宽限与 `ensureOnline` 保留：等待新 Token 期间 Android 不得发起 TCP 连接；持有已确认的新 Token 后可按 1 s 节奏重连；宽限期内未完成新 Token 交付与认证则按既有逻辑到期销毁虚拟显示器。该重连补发、交付确认与宽限期的配合需在 M5-007/M5-008 真机验证后确定最终实现，不得复用已消费或已失效的 Token。
+6. **ADB push 成功不等于取得**：GUI 必须在收到 Android 明确的读取/取得确认后才把 Token 视为 `Delivered` 并允许连接；若确认超时，Android 保持 `Reconnecting` 或进入 `Error`；M5-007A 决策：本轮 `start()` 不再自动重试交付，旧 Token 作废，由用户重新开始投屏时由 GUI 生成并交付新 Token（详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4 决策 6）。
 
 **实现要求：** 认证门必须在 `Server`/连接层与 `Session` 之间，未认证连接不得触发 `Session.hello`/`resize`/`InputInjector` 等；`AUTH` 失败只返回最小错误（不回显 Token）并关闭当前 TCP，失败计数与并发拒绝遵循 `docs/PROTOCOL.md` §5.2；日志与 `ERROR` 文本不得包含 token；交付/读取确认机制不得把 Token 暴露在普通日志、普通命令行参数或不受限制的环境变量中。
 
@@ -313,4 +315,4 @@ Android VideoDecoder:
   - **M5-008**：会话状态机与异常恢复（SCK/虚拟屏/编码器失败传播、代际标识、有界重试、控制队列有界、Android 生命周期与状态 UI、睡眠唤醒实测）。
   - **M5-009**：编解码回退与能力校验（HEVC→H.264 创建/运行时回退、解码失败反馈、目标尺寸/基础能力校验）。
   - **M5-010**：V1 平台基线验收与文档收尾（macOS 26.x Apple Silicon + Android 16 OPD2413 全链路/稳定性/1-4-8 小时记录）。
-- **建议顺序：** M5-007 → M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）。
+- **建议顺序：** M5-007A（协议实现设计冻结，已完成待审核）→ M5-007B（协议层与 AUTH 核心）→ M5-007C（Token 安全交付与三端编排）→ M5-007D（集成与 OPD2413 真机验收）→ M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）。依赖关系见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §12。

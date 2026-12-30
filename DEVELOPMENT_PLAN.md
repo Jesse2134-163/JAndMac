@@ -50,6 +50,7 @@ Each task must produce a verifiable result.
 - **M0-002** (original MacExtend runtime test): **WAIVED / EXEMPT** by the project owner; it is no longer a blocking condition for subsequent JAndMac development.
 - **M0-003** (technical direction review / architecture confirmation): DONE — `docs/M0-003-TECHNICAL-REVIEW.md`; decisions recorded in `docs/adr/0001-v1-technical-baseline.md`; architecture and SPEC updates delivered under M0-004.
 - **M0-004** (documentation synchronization): STATUS as tracked in this document's task list below; documentation baseline updated (SPEC, PROTOCOL, ARCHITECTURE, ADR, test vectors, README, BUILDING, AGENTS, PLAN). No source/build/script changes.
+- **M5-007A** (protocol implementation design freeze): DONE as design, pending project-owner review. Deliverable `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`; freezes AUTH state machines, Token lifecycle/failure/timeout/TTL, secure delivery with confirmation, reconnect scenarios A–H, ERROR rules, pre-auth side-effect isolation and test matrix. No source/build/script changes and no Git commit.
 - The original implementation milestones M1–M5 are **not retroactively marked DONE** here. Verification gaps, per-item status, and known issues are documented in `docs/IMPLEMENTATION_GAP_REPORT.md` and `docs/M0-003-TECHNICAL-REVIEW.md`. Remaining V1 hardening work is planned as M5-007 through M5-010 below.
 - Wi-Fi / `Transport` abstraction / `QUALITY` remain **M6 / V1.5**; stylus / keyboard / clipboard / multi-device remain **M7 / V2+**.
 
@@ -913,6 +914,12 @@ Baseline status: README, BUILDING and the protocol/architecture/ADR/test-vector 
 ## M5-007: Protocol v3 Hardening and USB Session Authentication
 
 Priority: High — recommended next implementation task (requires separate user authorization; do not start automatically).
+
+**M5-007A (design freeze, complete, pending review):** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md) freezes the three-end state machines, Token delivery/confirmation, failure/timeout/TTL decisions, reconnect scenarios A–H, ERROR handling and test matrix. Do not start implementation until the project owner reviews and approves M5-007A. The remaining work is split into sequential sub-tasks:
+
+- **M5-007B** — protocol layer & AUTH core (strict validation, AUTH/ERROR codecs, Host AuthGate/TokenEntry/RejectOnly, Android AUTH-first & ERROR parsing, CONFIG layout negotiation, unit tests).
+- **M5-007C** — Token secure delivery & three-end orchestration (GUI CSPRNG + stdin pipe, 0600 temp file + `adb push` + ack + `DELIVERED`, Android token read/ack, GUI auth state & bounded redelivery).
+- **M5-007D** — protocol integration & OPD2413 device acceptance (scenarios A–H, vectors O1–O11/N1–N24, log token scan, status marker updates).
 
 Scope:
 
