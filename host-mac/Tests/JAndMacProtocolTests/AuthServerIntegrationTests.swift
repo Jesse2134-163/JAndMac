@@ -1,0 +1,454 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import jandmac
+
+final class SpySessionDelegate: ServerDelegate {
+    private let lock = NSLock()
+    private var authenticatedIDs: [UInt64] = []
+    private var disconnectedIDs: [UInt64] = []
+    private var hellos = 0
+    private var pings = 0
+    private var touches = 0
+    private var others = 0
+    private(set) var sessionStarts = 0
+    private(set) var displayCreateAttempts = 0
+    private(set) var encoderCreateAttempts = 0
+    private(set) var inputInjectAttempts = 0
+
+    func clientAuthenticated(connectionID: UInt64) {
+        lock.lock()
+        authenticatedIDs.append(connectionID)
+        sessionStarts += 1
+        lock.unlock()
+    }
+
+    func received(_ message: Incoming, connectionID: UInt64) {
+        lock.lock()
+        switch message {
+        case .hello: hellos += 1
+        case .ping: pings += 1
+        case .touch:
+            touches += 1
+            inputInjectAttempts += 1
+        case .resize, .keyframeRequest: others += 1
+        }
+        lock.unlock()
+    }
+
+    func clientDisconnected(connectionID: UInt64) {
+        lock.lock()
+        disconnectedIDs.append(connectionID)
+        lock.unlock()
+    }
+
+    var authCount: Int { lock.lock(); defer { lock.unlock() }; return authenticatedIDs.count }
+    var authIDs: [UInt64] { lock.lock(); defer { lock.unlock() }; return authenticatedIDs }
+    var disconnectCount: Int { lock.lock(); defer { lock.unlock() }; return disconnectedIDs.count }
+    var helloCount: Int { lock.lock(); defer { lock.unlock() }; return hellos }
+    var pingCount: Int { lock.lock(); defer { lock.unlock() }; return pings }
+    var touchCount: Int { lock.lock(); defer { lock.unlock() }; return touches }
+    var otherCount: Int { lock.lock(); defer { lock.unlock() }; return others }
+    var totalCallbacks: Int {
+        lock.lock(); defer { lock.unlock() }
+        return authenticatedIDs.count + disconnectedIDs.count + hellos + pings + touches + others
+    }
+    var preAuthSideEffects: Int {
+        lock.lock(); defer { lock.unlock() }
+        return sessionStarts + displayCreateAttempts + encoderCreateAttempts + inputInjectAttempts + hellos + pings + touches + others + authenticatedIDs.count
+    }
+}
+
+final class AuthServerIntegrationTests: XCTestCase {
+    private let tokenA: [UInt8] = (0..<32).map { UInt8($0) }
+    private let tokenB: [UInt8] = (64..<96).map { UInt8($0) }
+    private let wrongToken: [UInt8] = [UInt8](repeating: 0xAA, count: 32)
+    private var servers: [Server] = []
+    private var clientFDs: [Int32] = []
+
+    override func tearDown() {
+        for server in servers { server.stop() }
+        servers.removeAll()
+        for fd in clientFDs { Darwin.close(fd) }
+        clientFDs.removeAll()
+        super.tearDown()
+    }
+
+    private func hexLine(_ bytes: [UInt8]) -> String {
+        bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func startServer(timeouts: AuthTimeouts = .frozen,
+                             status: StatusLineCollector? = nil) throws -> (Server, SpySessionDelegate, StatusLineCollector) {
+        let collector = status ?? StatusLineCollector()
+        let server = Server(port: 0, timeouts: timeouts, statusLog: { collector.append($0) })
+        let spy = SpySessionDelegate()
+        server.delegate = spy
+        try server.start()
+        servers.append(server)
+        return (server, spy, collector)
+    }
+
+    private func connect(port: UInt16) -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(rc, 0)
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        clientFDs.append(fd)
+        return fd
+    }
+
+    @discardableResult
+    private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, raw.baseAddress! + sent, raw.count - sent, 0)
+                if n > 0 { sent += n } else if n < 0 && errno == EINTR { continue } else { return false }
+            }
+            return true
+        }
+    }
+
+    private func readExact(_ fd: Int32, _ count: Int) -> Data? {
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let n = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + got, count - got, 0) }
+            if n > 0 { got += n } else if n < 0 && errno == EINTR { continue } else { return nil }
+        }
+        out.append(contentsOf: buf[0..<count])
+        return out
+    }
+
+    private func readError(_ fd: Int32) -> ErrorPayload? {
+        guard let header = readExact(fd, 5), header.count == 5 else { return nil }
+        let type = header[0]
+        let length = Int(header[1]) << 24 | Int(header[2]) << 16 | Int(header[3]) << 8 | Int(header[4])
+        guard length <= maxMessagePayload, let payload = length == 0 ? Data() : readExact(fd, length) else { return nil }
+        return try? parseError(type: type, payload: payload)
+    }
+
+    private func waitForEOF(_ fd: Int32) -> Bool {
+        var b: UInt8 = 0
+        let n = recv(fd, &b, 1, 0)
+        if n == 0 { return true }
+        if n < 0 && (errno == EINTR) { return waitForEOF(fd) }
+        return false
+    }
+
+    @discardableResult
+    private func waitUntil(_ timeout: Double = 2, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            usleep(2_000)
+        }
+        return condition()
+    }
+
+    private func helloMessage() -> Data {
+        var p = Data()
+        p.appendBE(UInt16(3))
+        p.appendBE(UInt16(1600))
+        p.appendBE(UInt16(2400))
+        p.appendBE(UInt16(320))
+        p.append(60)
+        p.append(3)
+        p.append(0)
+        precondition(p.count == 11)
+        return encodeMessage(.hello, p)
+    }
+
+    private func pingMessage(_ value: UInt64) -> Data {
+        var p = Data()
+        p.appendBE(value)
+        return encodeMessage(.ping, p)
+    }
+
+    // MARK: 1-5, 16-19: pre-auth isolation and wrong Token over real sockets
+
+    func testNoSessionDisplayEncoderOrInputBeforeAuth() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        XCTAssertEqual(server.tokenState, .delivered)
+
+        // Unauthenticated HELLO: must be refused and must not reach Session / display / encoder.
+        let helloFD = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        XCTAssertFalse(server.hasClient, "unauthenticated connection must not become clientFD")
+        XCTAssertEqual(spy.preAuthSideEffects, 0)
+        sendAll(helloFD, helloMessage())
+        let helloError = readError(helloFD)
+        XCTAssertEqual(helloError?.code, ProtocolErrorCode.authRequired.rawValue)
+        XCTAssertTrue(waitForEOF(helloFD))
+        XCTAssertEqual(spy.preAuthSideEffects, 0)
+        XCTAssertFalse(server.hasClient)
+        XCTAssertEqual(server.tokenState, .delivered)
+        XCTAssertEqual(server.tokenFailureCount, 0)
+        XCTAssertFalse(status.contains("AUTH_OK"))
+        XCTAssertFalse(status.contains("SESSION_ONLINE"))
+
+        // Unauthenticated TOUCH must not reach InputInjector / Session.
+        let touchFD = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        sendAll(touchFD, encodeMessage(.touch, Data([0, 0, 1, 0x80, 0, 0x80, 0])))
+        let touchError = readError(touchFD)
+        XCTAssertEqual(touchError?.code, ProtocolErrorCode.authRequired.rawValue)
+        XCTAssertTrue(waitForEOF(touchFD))
+        XCTAssertEqual(spy.inputInjectAttempts, 0)
+        XCTAssertEqual(spy.preAuthSideEffects, 0)
+
+        // Malformed AUTH: MALFORMED_MESSAGE, no failure count, no side effects.
+        let badFD = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        var badPayload = Data([1])
+        badPayload.appendBE(UInt16(31))
+        badPayload.append(contentsOf: [UInt8](repeating: 0x33, count: 31))
+        sendAll(badFD, encodeMessage(.auth, badPayload))
+        let badError = readError(badFD)
+        XCTAssertEqual(badError?.code, ProtocolErrorCode.malformedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(badFD))
+        XCTAssertEqual(server.tokenFailureCount, 0)
+        XCTAssertEqual(server.tokenState, .delivered)
+        XCTAssertEqual(spy.preAuthSideEffects, 0)
+        XCTAssertEqual(spy.displayCreateAttempts, 0)
+        XCTAssertEqual(spy.encoderCreateAttempts, 0)
+    }
+
+    func testRealSessionPreAuthHasNoDisplayOrEncoderSideEffects() throws {
+        var config = Config()
+        config.port = 0
+        config.input = false // avoid Accessibility prompt in unit tests
+        let session = Session(config: config)
+        try session.start()
+        defer { session.shutdown() }
+        XCTAssertFalse(session.hasCreatedDisplay)
+        XCTAssertFalse(session.hasEncoder)
+        XCTAssertTrue(session.loadToken(line: hexLine(tokenA)))
+        session.markTokenDelivered()
+
+        let fd = connect(port: session.boundPort)
+        XCTAssertTrue(waitUntil { session.authSlotActive })
+        sendAll(fd, helloMessage())
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.authRequired.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        // Session State: still no CGVirtualDisplay, no VideoToolbox encoder before AUTH.
+        XCTAssertFalse(session.hasCreatedDisplay)
+        XCTAssertFalse(session.hasEncoder)
+        XCTAssertEqual(session.tokenFailureCount, 0)
+    }
+
+    func testAuthenticatedHelloAndMessagesReachSession() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        let fd = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        // Coalesced AUTH + HELLO in one write exercises leftover-buffer handoff.
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 })
+        XCTAssertTrue(server.hasClient)
+        XCTAssertEqual(server.tokenState, .authenticated)
+        XCTAssertTrue(status.contains("AUTH_OK"))
+        XCTAssertFalse(status.lines.joined().contains(hexLine(tokenA)))
+        XCTAssertFalse(status.lines.joined().contains(hexLine(tokenA).uppercased()))
+        // AUTH_OK is stdout-only; it must not appear as bytes on the TCP connection.
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&pfd, 1, 50), 0, "AUTH must not produce a network ACK")
+
+        XCTAssertTrue(sendAll(fd, pingMessage(42)))
+        XCTAssertTrue(waitUntil { spy.pingCount == 1 })
+        XCTAssertTrue(sendAll(fd, encodeMessage(.touch, Data([0, 0, 1, 0x80, 0, 0x80, 0]))))
+        XCTAssertTrue(waitUntil { spy.touchCount == 1 })
+        XCTAssertEqual(spy.disconnectCount, 0)
+
+        Darwin.close(fd)
+        clientFDs.removeAll { $0 == fd }
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 && !server.hasClient })
+        XCTAssertEqual(server.tokenState, .invalidated)
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+    }
+
+    func testWrongTokenThreeTimesOverSocketInvalidates() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        for attempt in 1...3 {
+            let fd = connect(port: server.boundPort)
+            XCTAssertTrue(sendAll(fd, authMessage(wrongToken)))
+            let err = readError(fd)
+            XCTAssertEqual(err?.code, ProtocolErrorCode.authFailed.rawValue)
+            XCTAssertTrue(waitForEOF(fd))
+            XCTAssertEqual(server.tokenFailureCount, attempt)
+            XCTAssertTrue(spy.authIDs.isEmpty)
+            if attempt < 3 {
+                XCTAssertEqual(server.tokenState, .delivered)
+            } else {
+                XCTAssertEqual(server.tokenState, .invalidated)
+                XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+            }
+        }
+        XCTAssertTrue(status.contains("AUTH_FAILED attempts=1/3"))
+        XCTAssertTrue(status.contains("AUTH_FAILED attempts=2/3"))
+        XCTAssertTrue(status.contains("AUTH_FAILED attempts=3/3"))
+        // Correct Token is now rejected without being compared/counted.
+        let after = connect(port: server.boundPort)
+        let err = readError(after)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.authFailed.rawValue)
+        XCTAssertTrue(waitForEOF(after))
+        XCTAssertEqual(server.tokenFailureCount, 3)
+        XCTAssertEqual(server.tokenState, .invalidated)
+        XCTAssertFalse(status.lines.joined().contains(hexLine(tokenA)))
+    }
+
+    // MARK: 8-10: auth slot, AUTH_IN_PROGRESS and main timeout
+
+    func testAuthInProgressThenMainSuccessRejectsOthers() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+
+        let main = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        let concurrent = connect(port: server.boundPort)
+        let inProgress = readError(concurrent)
+        XCTAssertEqual(inProgress?.code, ProtocolErrorCode.authInProgress.rawValue)
+        XCTAssertTrue(waitForEOF(concurrent))
+        XCTAssertEqual(server.tokenFailureCount, 0)
+        XCTAssertEqual(server.tokenState, .authenticating)
+        XCTAssertTrue(spy.authIDs.isEmpty)
+
+        // Main connection succeeds.
+        XCTAssertTrue(sendAll(main, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 })
+        // Subsequent connection must get AUTH_FAILED (never AUTH_IN_PROGRESS).
+        let later = connect(port: server.boundPort)
+        let lateErr = readError(later)
+        XCTAssertEqual(lateErr?.code, ProtocolErrorCode.authFailed.rawValue)
+        XCTAssertTrue(waitForEOF(later))
+        XCTAssertEqual(status.count("AUTH_IN_PROGRESS"), 1)
+        XCTAssertTrue(server.hasClient)
+        XCTAssertEqual(server.tokenState, .authenticated)
+        // Main connection still works.
+        XCTAssertTrue(sendAll(main, pingMessage(7)))
+        XCTAssertTrue(waitUntil { spy.pingCount == 1 })
+        XCTAssertEqual(spy.disconnectCount, 0)
+    }
+
+    func testMainAuthTimeoutReleasesSlotForNextConnection() throws {
+        let timeouts = AuthTimeouts(authTimeout: 0.3, tokenTTL: 30, tokenDeliveryTimeout: 10, maxFailures: 3)
+        let (server, spy, status) = try startServer(timeouts: timeouts)
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+
+        let main = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        let concurrent = connect(port: server.boundPort)
+        XCTAssertEqual(readError(concurrent)?.code, ProtocolErrorCode.authInProgress.rawValue)
+        XCTAssertTrue(waitForEOF(concurrent))
+
+        let timeoutErr = readError(main)
+        XCTAssertEqual(timeoutErr?.code, ProtocolErrorCode.authTimeout.rawValue)
+        XCTAssertTrue(waitForEOF(main))
+        XCTAssertTrue(waitUntil { server.tokenState == .delivered && server.authSlotConnectionID == nil })
+        XCTAssertEqual(server.tokenFailureCount, 0)
+        XCTAssertTrue(status.contains("AUTH_TIMEOUT"))
+        XCTAssertTrue(spy.authIDs.isEmpty)
+
+        let competitor = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(competitor, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 })
+        XCTAssertEqual(server.tokenFailureCount, 0)
+        XCTAssertEqual(server.tokenState, .authenticated)
+    }
+
+    func testFragmentedAuthDoesNotExtendDeadlineOverSocket() throws {
+        let timeouts = AuthTimeouts(authTimeout: 0.6, tokenTTL: 30, tokenDeliveryTimeout: 10, maxFailures: 3)
+        let (server, spy, status) = try startServer(timeouts: timeouts)
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        let fd = connect(port: server.boundPort)
+        let msg = [UInt8](authMessage(tokenA))
+        // Drip-feed partial AUTH bytes; every recv succeeds but total exceeds the absolute deadline.
+        XCTAssertTrue(sendAll(fd, Data(msg[0..<5])))
+        usleep(150_000)
+        XCTAssertTrue(sendAll(fd, Data(msg[5..<15])))
+        usleep(150_000)
+        XCTAssertTrue(sendAll(fd, Data(msg[15..<30])))
+        // Wait past the 0.6 s absolute deadline, then send the remaining bytes; they must not help.
+        usleep(300_000)
+        _ = sendAll(fd, Data(msg[30...]))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.authTimeout.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { server.tokenState == .delivered && server.authSlotConnectionID == nil })
+        XCTAssertEqual(server.tokenFailureCount, 0)
+        XCTAssertTrue(status.contains("AUTH_TIMEOUT"))
+        XCTAssertTrue(spy.authIDs.isEmpty)
+    }
+
+    // MARK: 12: TTL over socket
+
+    func testTokenTTLExpiryOverSocket() throws {
+        let timeouts = AuthTimeouts(authTimeout: 5, tokenTTL: 0.25, tokenDeliveryTimeout: 10, maxFailures: 3)
+        let (server, spy, status) = try startServer(timeouts: timeouts)
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        XCTAssertTrue(waitUntil { status.contains("AUTH_TOKEN_EXPIRED") })
+        XCTAssertEqual(server.tokenState, .invalidated)
+        let fd = connect(port: server.boundPort)
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.authFailed.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(spy.authIDs.isEmpty)
+    }
+
+    // MARK: 15: generation isolation on the wire
+
+    func testTokenReplacementClosesOldBoundConnectionAndIsolatesNewToken() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        let oldFD = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(oldFD, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 })
+        let oldConnectionID = spy.authIDs[0]
+
+        // Replace Token while old connection is bound.
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenB)))
+        XCTAssertEqual(server.tokenState, .created)
+        XCTAssertEqual(server.tokenGeneration, 2)
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertFalse(server.hasClient)
+        XCTAssertTrue(waitForEOF(oldFD))
+        XCTAssertTrue(status.contains("TOKEN_LOADED"))
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+
+        server.markTokenDelivered()
+        let newFD = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(newFD, authMessage(tokenB) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 2 && spy.helloCount == 2 })
+        XCTAssertEqual(spy.authIDs.count, 2)
+        XCTAssertNotEqual(spy.authIDs[1], oldConnectionID)
+        XCTAssertEqual(server.tokenState, .authenticated)
+        XCTAssertTrue(server.hasClient)
+        XCTAssertTrue(status.lines.joined().contains("AUTH_OK"))
+        XCTAssertFalse(status.lines.joined().contains(hexLine(tokenB)))
+    }
+}

@@ -1,13 +1,13 @@
 # JAndMac 架构说明（V1 基线）
 
 **状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
-**代码基线：** Git `main` 提交 `4a9732a`（M5-007B-02 纯协议层实现完成；连接层尚未接入 AUTH 状态机；本文件不修改源码）  
+**代码基线：** Git `main` 提交 `16e8599` + M5-007B-03 未提交修改（Host 侧 AuthGate 已实现并强制 AUTH；Android 连接层与 GUI Token 交付仍属 M5-007C 待接入）  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
 **协议细节：** [`docs/PROTOCOL.md`](PROTOCOL.md)
 
 > **阅读说明**
 >
-> - **【现状】**：当前代码基线（`4a9732a`）源码中已经存在的实现。**M5-007B-02 已完成纯协议层**（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；**`Server.swift` / `Session.swift` / `Connection.kt` 尚未接入 AUTH 状态机，AUTH 尚未启用。**
+> - **【现状】**：M5-007B-02 已完成纯协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`。**Android `Connection.kt` 与 GUI Token 交付（M5-007C）尚未接入，端到端认证暂不可用。**
 > - **【V1 目标】**：M0-003 已决策、连接层与运行时尚未实现的要求（AUTH 状态机与 Token 生命周期、严格校验接入连接层、ERROR 运行时处理、状态机/恢复、编解码回退、Android 状态 UI 等）。
 > - 本文件不替代逐项源码审计（见 [`IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md)），只说明架构、边界、数据流与目标约束。
 

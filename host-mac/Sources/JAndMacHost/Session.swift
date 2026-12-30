@@ -89,7 +89,8 @@ final class Session: ServerDelegate {
     private let display: VirtualDisplay
     private let capturer = Capturer()
     private let cursorTracker = CursorTracker()
-    private let injector: InputInjector?
+    private var injector: InputInjector?
+    private let inputEnabled: Bool
     private let queue = DispatchQueue(label: "jandmac.session")
     private var encoder: Encoder?
     private var gate: FrameGate?
@@ -102,17 +103,36 @@ final class Session: ServerDelegate {
     private var fps = 60
     private var removal: DispatchWorkItem?
     private var connected = false
+    private var authenticatedConnectionID: UInt64?
+    private var sessionOnlineAnnounced = false
+    private let connectionStateLock = NSLock()
+    private var activeConnectionID: UInt64?
 
     init(config: Config) {
         self.config = config
         server = Server(port: config.port)
         display = VirtualDisplay(name: config.name, hiDPI: config.hiDPI, scale: config.scale)
-        injector = config.input ? InputInjector() : nil
+        inputEnabled = config.input
         if !config.input { Log.info("touch input disabled (--no-input)") }
         server.delegate = self
     }
 
     func start() throws { try server.start() }
+
+    // Read-only observers used by tests (no side effects; pre-auth values stay false/0).
+    var boundPort: UInt16 { server.boundPort }
+    var authSlotActive: Bool { server.authSlotConnectionID != nil }
+    var hasCreatedDisplay: Bool { display.displayID != 0 }
+    var hasEncoder: Bool { encoder != nil }
+    var tokenFailureCount: Int { server.tokenFailureCount }
+
+    // MARK: Token control (stdin pipe, forwarded to Server/AuthGate)
+
+    @discardableResult
+    func loadToken(line: String) -> Bool { server.loadToken(line: line) }
+    func markTokenDelivered() { server.markTokenDelivered() }
+    func invalidateToken() { server.invalidateToken() }
+    func handleStdinEOF() { server.handleStdinEOF() }
 
     /// Ctrl+C / SIGTERM: tell the phone, stop everything, remove the display.
     /// Never blocks for long: waits at most 2 s for the stream to stop, then removes the display anyway.
@@ -125,23 +145,37 @@ final class Session: ServerDelegate {
         DispatchQueue.global().async { [server] in server.flush(); flushed.signal() }
         _ = flushed.wait(timeout: .now() + 1)
         onMain { display.destroy() }
+        server.stop()
     }
 
-    // MARK: ServerDelegate (called on the reader thread)
+    // MARK: ServerDelegate (called on the reader/control thread)
 
-    func clientConnected() {
+    /// Only called after AUTH succeeded; AUTHENTICATED is not the same as SESSION_ONLINE.
+    func clientAuthenticated(connectionID: UInt64) {
+        setActiveConnection(connectionID)
         queue.async { [self] in
             connected = true
+            authenticatedConnectionID = connectionID
+            sessionOnlineAnnounced = false
             keyframeRequests = 0
             removal?.cancel()
             removal = nil
+            // Input is initialized only after AUTH: no Accessibility prompt or input path pre-AUTH.
+            if inputEnabled, injector == nil { injector = InputInjector() }
         }
     }
 
-    func clientDisconnected() {
+    func clientDisconnected(connectionID: UInt64) {
+        // Clear the synchronous generation guard first so stale reader-thread messages are dropped.
+        guard clearActiveConnection(connectionID) else { return }
         queue.async { [self] in
+            guard authenticatedConnectionID == connectionID else { return }
+            authenticatedConnectionID = nil
             connected = false
+            sessionOnlineAnnounced = false
+            Log.info("SESSION_DISCONNECTED")
             stopStream()
+            Log.info("SESSION_STOPPED")
             let work = DispatchWorkItem { [self] in
                 guard !connected else { return }
                 Log.info("no reconnect within \(Int(Config.reconnectGraceSeconds)) s: removing display")
@@ -152,20 +186,43 @@ final class Session: ServerDelegate {
         }
     }
 
-    func received(_ message: Incoming) {
+    private func setActiveConnection(_ id: UInt64) {
+        connectionStateLock.lock(); activeConnectionID = id; connectionStateLock.unlock()
+    }
+
+    private func clearActiveConnection(_ id: UInt64) -> Bool {
+        connectionStateLock.lock(); defer { connectionStateLock.unlock() }
+        guard activeConnectionID == id else { return false }
+        activeConnectionID = nil
+        return true
+    }
+
+    private func isActiveConnection(_ id: UInt64) -> Bool {
+        connectionStateLock.lock(); defer { connectionStateLock.unlock() }
+        return activeConnectionID == id
+    }
+
+    func received(_ message: Incoming, connectionID: UInt64) {
+        guard isActiveConnection(connectionID) else { return }
         switch message {
         case .touch(let t): if display.displayID != 0 { injector?.handle(t, displayID: display.displayID) }
-        case .ping(let t): server.send(pongMessage(t))
+        case .ping(let t): if isActiveConnection(connectionID) { server.send(pongMessage(t)) }
         case .keyframeRequest:
             queue.async { [self] in
-                guard encoder != nil else { return }
+                guard isActiveConnection(connectionID), encoder != nil else { return }
                 keyframeRequests += 1
                 Log.info("keyframe requested by phone (#\(keyframeRequests))")
                 encoder?.requestKeyframe()
                 capturer.redeliverLast()
             }
-        case .hello(let h): queue.async { [self] in hello(h) }
-        case .resize(let w, let h, let dpi): queue.async { [self] in resize(w, h, dpi) }
+        case .hello(let h): queue.async { [self] in
+            guard isActiveConnection(connectionID) else { return }
+            hello(h)
+        }
+        case .resize(let w, let h, let dpi): queue.async { [self] in
+            guard isActiveConnection(connectionID) else { return }
+            resize(w, h, dpi)
+        }
         }
     }
 
@@ -320,6 +377,11 @@ final class Session: ServerDelegate {
             cursorTracker.start(displayID: displayID) { [weak self] state in
                 self?.server.send(cursorMessage(state))
             }
+        }
+        // SESSION_ONLINE only after HELLO + display + stream are all up; AUTHENTICATED is earlier.
+        if !sessionOnlineAnnounced {
+            sessionOnlineAnnounced = true
+            Log.info("SESSION_ONLINE")
         }
     }
 

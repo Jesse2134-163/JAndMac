@@ -1,7 +1,7 @@
 # JAndMac 协议规范（V1 线协议基线）
 
 **状态：** V1 目标规范（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
-**对应代码基线：** Git `main` 提交 `4a9732a`（M5-007B-02 纯协议层实现完成；`Server.swift` / `Session.swift` / `Connection.kt` 连接层尚未接入 AUTH 状态机）  
+**对应代码基线：** Git `main` 提交 `16e8599`（M5-007B-02 纯协议层 + M5-007B-03 macOS Host 侧 AuthGate/Token 生命周期/认证前副作用隔离已实现；**Android `Connection.kt` 与 GUI Token 交付（M5-007C）尚未接入**）  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
 **测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
 **M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）
@@ -12,7 +12,8 @@
 >
 > - **【已实现】**：当前代码基线（`4a9732a`）中 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Connection.kt` 已经具备的行为。
 > - **【V1 目标】**：M0-003 已决策、但截至本文件编写时**尚未实现**的 V1 要求（AUTH 连接层状态机、CONFIG 布局协商、解码失败反馈与运行时回退等）。
-> - **纯协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已完成并有自动化测试；**`Server.swift` / `Session.swift` / `Connection.kt` 尚未接入 AUTH 状态机或严格校验**，AUTH 尚未在连接中启用，不得视为认证已上线。
+> - **纯协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已完成并有自动化测试。
+> - **Host 侧 AUTH 已启用（M5-007B-03）**：`Server.swift` + `AuthGate.swift` 已强制 AUTH（从 stdin 管道读取 32B Token 首行与 `DELIVERED`/`INVALIDATE` 控制行；唯一认证槽、常数时间比较、5s 绝对 deadline、跨连接 3 次失败作废、30s TTL、认证成功即消费并绑定连接、认证前不调用 `Session` / 不建屏 / 不采集 / 不创建编码器 / 不处理输入）。**Android `Connection.kt` 仍未首发 AUTH，GUI 仍未生成/交付 Token（M5-007C），因此当前分阶段状态下属 Host 已强制认证、端到端真机投屏需待 M5-007C/D；不得宣称 Android/GUI 认证链路已完成。** 下文历史条目中"连接层尚未接入/尚未启用 AUTH"均特指 Android 与 GUI 交付侧。
 >
 > 阅读或实现时不得把【V1 目标】当作现有能力，也不得未经任务授权直接修改源码。协议实现任务完成后，应把对应条目标记为【已实现】。
 

@@ -2,29 +2,56 @@ import Darwin
 import Foundation
 
 protocol ServerDelegate: AnyObject {
-    func clientConnected()
-    func received(_ message: Incoming)
-    func clientDisconnected()
+    /// Called once per TCP connection after a successful AUTH. No callback is delivered for
+    /// unauthenticated or rejected connections.
+    func clientAuthenticated(connectionID: UInt64)
+    func received(_ message: Incoming, connectionID: UInt64)
+    func clientDisconnected(connectionID: UInt64)
 }
 
-/// TCP server on 127.0.0.1 (reached from the phone through `adb reverse`). One client at a time.
-/// The reader thread owns reading; every write goes through one serial queue, so a frame is never
-/// interleaved with control messages. Frames are accepted one at a time by the session's gate;
-/// `sendFrame` calls its completion only after the bytes have left (or the write failed).
+/// TCP server on 127.0.0.1 (reached from the phone through `adb reverse`).
+/// Every accepted connection goes through `AuthGate`; only a connection that completes AUTH is
+/// registered as `clientFD` and handed to the Session. Unauthenticated bytes never reach the
+/// Session and never use the session write queue.
+/// The reader thread owns reading; every write after authentication goes through one serial
+/// queue, so a frame is never interleaved with control messages. Frames are accepted one at a
+/// time by the session's gate; `sendFrame` calls its completion only after the bytes have left
+/// (or the write failed).
 final class Server {
     weak var delegate: ServerDelegate?
     private let port: UInt16
+    private let timeouts: AuthTimeouts
+    private let clock: () -> Double
+    private let gate: AuthGate
     private var listenFD: Int32 = -1
     private let lock = NSLock()
-    private var clientFD: Int32 = -1         // guarded by lock
-    private var queuedFrames = 0              // guarded by lock
+    private var clientFD: Int32 = -1               // authenticated client only; guarded by lock
+    private var clientConnectionID: UInt64 = 0     // guarded by lock
+    private var authFD: Int32 = -1                 // current auth-slot connection; guarded by lock
+    private var authConnectionID: UInt64 = 0       // guarded by lock
+    private var rejectOnlyActive = 0               // guarded by lock (max 2 concurrent)
+    private var queuedFrames = 0                   // guarded by lock
     private let writeQueue = DispatchQueue(label: "jandmac.socket.write")
+    private(set) var boundPort: UInt16 = 0
 
     // Stats, logged every 5 s (guarded by lock)
     private var sentFrames = 0, sentBytes = 0, drops = 0, cursorMessages = 0
     private var statsTimer: DispatchSourceTimer?
+    private var authTimer: DispatchSourceTimer?
 
-    init(port: UInt16) { self.port = port }
+    init(port: UInt16, timeouts: AuthTimeouts = .frozen,
+         clock: @escaping () -> Double = MonotonicClock.now,
+         statusLog: ((String) -> Void)? = nil) {
+        self.port = port
+        self.timeouts = timeouts
+        self.clock = clock
+        gate = AuthGate(timeouts: timeouts, emit: statusLog ?? { Log.info($0) })
+    }
+
+    deinit {
+        authTimer?.cancel()
+        statsTimer?.cancel()
+    }
 
     func start() throws {
         listenFD = socket(AF_INET, SOCK_STREAM, 0)
@@ -41,12 +68,69 @@ final class Server {
         guard bound == 0, listen(listenFD, 2) == 0 else {
             throw ProtocolError(description: "cannot listen on 127.0.0.1:\(port) (errno \(errno)); is another host running?")
         }
-        Log.info("listening on 127.0.0.1:\(port)")
+        var actual = sockaddr_in()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actual) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(listenFD, $0, &actualLen) }
+        }
+        boundPort = UInt16(bigEndian: actual.sin_port)
+        Log.info("listening on 127.0.0.1:\(boundPort)")
         Thread.detachNewThread { [weak self] in self?.acceptLoop() }
         startStats()
+        startAuthTimer()
+    }
+
+    /// Test/shutdown helper: stop accepting, expire Token and drop any active connection.
+    func stop() {
+        authTimer?.cancel(); authTimer = nil
+        statsTimer?.cancel(); statsTimer = nil
+        let lfd = listenFD
+        listenFD = -1
+        if lfd >= 0 { shutdown(lfd, SHUT_RDWR); close(lfd) }
+        gate.invalidate(now: clock())
+        drainPendingConnections()
+        lock.lock()
+        let afd = authFD, cfd = clientFD, cid = clientConnectionID
+        authFD = -1; authConnectionID = 0
+        clientFD = -1; clientConnectionID = 0
+        lock.unlock()
+        if afd >= 0 { shutdown(afd, SHUT_RDWR) }
+        if cfd >= 0 {
+            shutdown(cfd, SHUT_RDWR)
+            delegate?.clientDisconnected(connectionID: cid)
+        }
     }
 
     var hasClient: Bool { lock.lock(); defer { lock.unlock() }; return clientFD >= 0 }
+    var tokenState: TokenState { gate.currentState }
+    var tokenFailureCount: Int { gate.currentFailureCount }
+    var tokenGeneration: UInt64 { gate.currentTokenGeneration }
+    var authSlotConnectionID: UInt64? { gate.activeAuthConnection }
+
+    // MARK: Token control lines (from GUI stdin pipe; never logged)
+
+    @discardableResult
+    func loadToken(line: String) -> Bool {
+        let result = gate.loadToken(hexLine: line, now: clock())
+        drainPendingConnections()
+        if case .loaded = result { return true }
+        return false
+    }
+
+    func markTokenDelivered() {
+        gate.markDelivered(now: clock())
+        drainPendingConnections()
+    }
+
+    func invalidateToken() {
+        gate.invalidate(now: clock())
+        drainPendingConnections()
+    }
+
+    func handleStdinEOF() {
+        gate.invalidate(now: clock())
+        drainPendingConnections()
+    }
 
     /// Queues a control message (CONFIG, PONG, BYE, CURSOR). Never dropped.
     func send(_ data: Data) { enqueue(data) }
@@ -94,55 +178,274 @@ final class Server {
         }
     }
 
+    // MARK: Accept / auth / reject
+
     private func acceptLoop() {
         while true {
-            let fd = accept(listenFD, nil, nil)
-            if fd < 0 { if errno == EINTR { continue }; Log.error("accept failed: errno \(errno)"); return }
-            lock.lock()
-            if clientFD >= 0 {
-                lock.unlock()
-                Log.info("refused a second connection (only one phone at a time)")
-                close(fd)
-                continue
+            let lfd = listenFD
+            let fd = accept(lfd, nil, nil)
+            if fd < 0 {
+                if errno == EINTR { continue }
+                if listenFD < 0 { return }
+                Log.error("accept failed: errno \(errno)")
+                return
             }
             var on: Int32 = 1
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-            var timeout = timeval(tv_sec: Config.linkTimeoutSeconds, tv_usec: 0) // silent 3 s → dead link
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-            clientFD = fd
-            queuedFrames = 0
-            lock.unlock()
-            Log.info("phone connected")
-            delegate?.clientConnected()
-            Thread.detachNewThread { [weak self] in self?.readLoop(fd) }
+
+            let decision = gate.acceptConnection(now: clock())
+            if listenFD < 0 {
+                shutdown(fd, SHUT_RDWR)
+                close(fd)
+                return
+            }
+            if decision.beginAuth, let deadline = decision.deadline {
+                lock.lock()
+                authFD = fd
+                authConnectionID = decision.connectionID
+                lock.unlock()
+                Log.info("connection \(decision.connectionID) accepted; awaiting auth")
+                Thread.detachNewThread { [weak self] in
+                    self?.authLoop(fd: fd, connectionID: decision.connectionID, deadline: deadline)
+                }
+            } else if let code = decision.rejectError {
+                startRejectOnly(fd: fd, code: code)
+            } else {
+                // Token not delivered yet (or no Token): close without touching Session.
+                shutdown(fd, SHUT_RDWR)
+                close(fd)
+            }
+            drainPendingConnections()
         }
     }
 
-    private func readLoop(_ fd: Int32) {
-        var reason = "closed"
+    /// Reject-only connection: one best-effort ERROR then close, at most 2 concurrent.
+    private func startRejectOnly(fd: Int32, code: ProtocolErrorCode) {
+        lock.lock()
+        if rejectOnlyActive >= 2 {
+            lock.unlock()
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+            return
+        }
+        rejectOnlyActive += 1
+        lock.unlock()
+        Thread.detachNewThread { [weak self] in
+            guard let self else { shutdown(fd, SHUT_RDWR); close(fd); return }
+            self.sendErrorBestEffort(fd: fd, code: code, message: Self.fixedMessage(for: code))
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+            self.lock.lock()
+            self.rejectOnlyActive -= 1
+            self.lock.unlock()
+        }
+    }
+
+    private static func fixedMessage(for code: ProtocolErrorCode) -> String {
+        switch code {
+        case .authFailed: return "auth failed"
+        case .authInProgress: return "auth in progress"
+        case .authTimeout: return "auth timeout"
+        case .authRequired: return "auth required"
+        case .malformedMessage: return "malformed message"
+        case .messageTooLarge: return "message too large"
+        default: return "internal error"
+        }
+    }
+
+    private func sendErrorBestEffort(fd: Int32, code: ProtocolErrorCode, message: String) {
+        guard code.isHostToClient else { return }
+        let data = errorMessage(type: .errorToClient, code: code, message: message)
+        var timeout = timeval(tv_sec: 0, tv_usec: 500_000)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = writeAll(fd, data)
+    }
+
+    /// Absolute 5 s AUTH deadline from accept: partial reads never extend it.
+    private func authLoop(fd: Int32, connectionID: UInt64, deadline: Double) {
+        var buf = [UInt8](repeating: 0, count: 512)
         while true {
-            guard let header = readExact(fd, 5) else { reason = "connection closed or silent for 3 s"; break }
+            let now = clock()
+            let remaining = deadline - now
+            if remaining <= 0 {
+                let decision = gate.timeout(connectionID: connectionID, now: clock())
+                finishAuthDecision(fd: fd, connectionID: connectionID, decision: decision)
+                return
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ms = max(1, Int32((remaining * 1000).rounded(.up)))
+            let pr = poll(&pfd, 1, ms)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                sendErrorBestEffort(fd: fd, code: .internalError, message: "internal error")
+                let _ = gate.connectionClosed(connectionID: connectionID, now: clock())
+                closeAuthConnection(fd: fd, connectionID: connectionID)
+                drainPendingConnections()
+                return
+            }
+            if pr == 0 { continue }
+            let n = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress!, $0.count, 0) }
+            if n > 0 {
+                let decision = gate.receive(connectionID: connectionID, bytes: Data(buf[0..<n]), now: clock())
+                switch decision {
+                case .needMore:
+                    continue
+                case .errorAndClose, .authenticated:
+                    finishAuthDecision(fd: fd, connectionID: connectionID, decision: decision)
+                    return
+                }
+            } else if n == 0 {
+                let _ = gate.connectionClosed(connectionID: connectionID, now: clock())
+                closeAuthConnection(fd: fd, connectionID: connectionID)
+                drainPendingConnections()
+                return
+            } else {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                let _ = gate.connectionClosed(connectionID: connectionID, now: clock())
+                closeAuthConnection(fd: fd, connectionID: connectionID)
+                drainPendingConnections()
+                return
+            }
+        }
+    }
+
+    private func finishAuthDecision(fd: Int32, connectionID: UInt64, decision: AuthReceiveDecision) {
+        switch decision {
+        case .needMore:
+            let _ = gate.connectionClosed(connectionID: connectionID, now: clock())
+            closeAuthConnection(fd: fd, connectionID: connectionID)
+            drainPendingConnections()
+        case .errorAndClose(let code, let message):
+            sendErrorBestEffort(fd: fd, code: code, message: message)
+            closeAuthConnection(fd: fd, connectionID: connectionID)
+            drainPendingConnections()
+        case .authenticated(let cid, let leftover):
+            handleAuthenticated(fd: fd, connectionID: cid, leftover: leftover)
+        }
+    }
+
+    private func closeAuthConnection(fd: Int32, connectionID: UInt64) {
+        lock.lock()
+        if authConnectionID == connectionID {
+            authFD = -1
+            authConnectionID = 0
+        }
+        lock.unlock()
+        shutdown(fd, SHUT_RDWR)
+        close(fd)
+    }
+
+    private func handleAuthenticated(fd: Int32, connectionID: UInt64, leftover: Data) {
+        lock.lock()
+        if authConnectionID == connectionID {
+            authFD = -1
+            authConnectionID = 0
+        }
+        // Defensive: detach any stale bound fd before flushing queued writes so old-generation
+        // frames cannot be written to the new connection.
+        let staleFD = clientFD
+        let staleID = clientConnectionID
+        clientFD = -1
+        clientConnectionID = 0
+        lock.unlock()
+        if staleFD >= 0 { shutdown(staleFD, SHUT_RDWR) }
+        writeQueue.sync {}
+        if staleFD >= 0 { delegate?.clientDisconnected(connectionID: staleID) }
+        lock.lock()
+        clientFD = fd
+        clientConnectionID = connectionID
+        queuedFrames = 0
+        lock.unlock()
+        var timeout = timeval(tv_sec: Config.linkTimeoutSeconds, tv_usec: 0) // silent 3 s → dead link
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        Log.info("phone authenticated (connection \(connectionID))")
+        delegate?.clientAuthenticated(connectionID: connectionID)
+        Thread.detachNewThread { [weak self] in
+            self?.readLoop(fd, connectionID: connectionID, initial: leftover)
+        }
+        drainPendingConnections()
+    }
+
+    /// Shuts down (not closes) connections that AuthGate asked to terminate. The owning thread
+    /// still owns the fd and performs `close()`.
+    private func drainPendingConnections() {
+        for id in gate.takeConnectionsToClose() { closeConnectionByID(id) }
+    }
+
+    private func closeConnectionByID(_ id: UInt64) {
+        lock.lock()
+        let afd = authConnectionID == id ? authFD : -1
+        let cfd = clientConnectionID == id ? clientFD : -1
+        if cfd >= 0 {
+            clientFD = -1
+            clientConnectionID = 0
+        }
+        lock.unlock()
+        if afd >= 0 { shutdown(afd, SHUT_RDWR) }
+        if cfd >= 0 {
+            shutdown(cfd, SHUT_RDWR)
+            delegate?.clientDisconnected(connectionID: id)
+        }
+    }
+
+    // MARK: Authenticated reader
+
+    private func readLoop(_ fd: Int32, connectionID: UInt64, initial: Data) {
+        var prefix = initial
+        var reason = "closed"
+
+        func readExact(_ count: Int) -> Data? {
+            var out = Data(capacity: count)
+            if !prefix.isEmpty {
+                let take = min(count, prefix.count)
+                out.append(prefix.prefix(take))
+                prefix.removeFirst(take)
+            }
+            let need = count - out.count
+            if need > 0 {
+                guard let tail = readExactFD(fd, need) else { return nil }
+                out.append(tail)
+            }
+            return out
+        }
+
+        while true {
+            guard let header = readExact(5) else { reason = "connection closed or silent for 3 s"; break }
             let type = header[0]
             let length = Int(header[1]) << 24 | Int(header[2]) << 16 | Int(header[3]) << 8 | Int(header[4])
             guard length <= Config.maxMessageBytes else { reason = "message too large (\(length) bytes)"; break }
-            guard let payload = length == 0 ? Data() : readExact(fd, length) else { reason = "connection closed"; break }
+            guard let payload = length == 0 ? Data() : readExact(length) else { reason = "connection closed"; break }
             do {
-                delegate?.received(try parseIncoming(type: type, payload: payload))
+                delegate?.received(try parseIncoming(type: type, payload: payload), connectionID: connectionID)
             } catch {
                 reason = "\(error)"
                 break
             }
         }
-        lock.lock(); clientFD = -1; lock.unlock()
+
+        let effect = gate.connectionClosed(connectionID: connectionID, now: clock())
+        lock.lock()
+        let wasBound = clientFD == fd && clientConnectionID == connectionID
+        if wasBound {
+            clientFD = -1
+            clientConnectionID = 0
+        }
+        lock.unlock()
         writeQueue.sync {} // let in-flight writes finish before the fd number can be reused
         shutdown(fd, SHUT_RDWR)
         close(fd)
-        Log.info("phone disconnected: \(reason)")
-        delegate?.clientDisconnected()
+        if effect == .boundInvalidated {
+            Log.info("phone disconnected: \(reason)")
+            delegate?.clientDisconnected(connectionID: connectionID)
+        } else {
+            Log.info("connection \(connectionID) closed: \(reason)")
+        }
+        drainPendingConnections()
     }
 
-    private func readExact(_ fd: Int32, _ count: Int) -> Data? {
+    private func readExactFD(_ fd: Int32, _ count: Int) -> Data? {
         var buf = [UInt8](repeating: 0, count: count)
         var got = 0
         while got < count {
@@ -161,6 +464,17 @@ final class Server {
             }
             return true
         }
+    }
+
+    private func startAuthTimer() {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        t.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(10))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            for id in self.gate.tick(now: self.clock()) { self.closeConnectionByID(id) }
+        }
+        t.resume()
+        authTimer = t
     }
 
     private func startStats() {

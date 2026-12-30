@@ -36,6 +36,18 @@ case "run":
     let session = Session(config: config)
     do { try session.start() } catch { fail("\(error)") }
     onSignals { session.shutdown() }
+    TokenInputReader(onLine: { line in
+        let control = line.trimmingCharacters(in: .whitespaces)
+        if control == "DELIVERED" {
+            session.markTokenDelivered()
+        } else if control == "INVALIDATE" {
+            session.invalidateToken()
+        } else {
+            _ = session.loadToken(line: control)
+        }
+    }, onEOF: {
+        session.handleStdinEOF()
+    }).start()
     Log.info("waiting for the phone (start the app, or use the GUI / scripts/run.sh)")
     CFRunLoopRun()
 
