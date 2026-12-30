@@ -36,8 +36,17 @@ import kotlin.math.roundToInt
  * transparent and never composites it — the arrow is drawn but never shown. A sub-window has its own
  * layer above the activity window and is immune to this.
  */
+/** One-shot result of reading the GUI-delivered Token file in [MainActivity.onCreate]. */
+sealed class SessionAuthInput {
+    object WaitingForToken : SessionAuthInput()
+    class TokenReady(val sessionID: String) : SessionAuthInput()
+    class TokenUnavailable(val reason: TokenFileResult.Failure.Reason) : SessionAuthInput()
+}
+
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private val ui = Handler(Looper.getMainLooper())
+    private var sessionCredentials: SessionCredentials? = null
+    private var sessionInput: SessionAuthInput = SessionAuthInput.WaitingForToken
     private lateinit var root: FrameLayout
     private lateinit var view: SurfaceView
     private lateinit var cursorView: CursorView
@@ -95,6 +104,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             animationStyle = 0
         }
 
+        // M5-007D-02A: read/validate/delete the delivered Token file and write the ACK before the
+        // connection layer is even constructed. M5-007D-02B will consume the verified credentials
+        // to send AUTH first; the TCP message order here is intentionally unchanged for now.
+        loadSessionToken()
+
         val port = intent.getIntExtra("port", Protocol.DEFAULT_PORT)
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
         connection = Connection(
@@ -119,7 +133,41 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (::cursorPopup.isInitialized && cursorPopup.isShowing) cursorPopup.dismiss()
         if (started) connection.stop()
         decoder.release()
+        sessionCredentials?.zeroize()
+        sessionCredentials = null
     }
+
+    /**
+     * Reads the Token file once per Activity creation. Success stores the verified credentials
+     * (the ACK has already been written by [SessionTokenFile]); failure keeps any invalid Token
+     * away from the connection layer and leaves a recognizable waiting/error state.
+     */
+    private fun loadSessionToken() {
+        when (val result = SessionTokenFile.loadFrom(this)) {
+            is TokenFileResult.Success -> {
+                sessionCredentials = result.credentials
+                sessionInput = SessionAuthInput.TokenReady(result.credentials.sessionID)
+                // sessionID is non-secret metadata; the Token bytes are never logged.
+                Log.i(Protocol.TAG, "session token ready, sessionID=${result.credentials.sessionID}")
+            }
+            is TokenFileResult.Failure -> {
+                sessionCredentials?.zeroize()
+                sessionCredentials = null
+                sessionInput = SessionAuthInput.TokenUnavailable(result.reason)
+                Log.w(Protocol.TAG, "session token unavailable: ${result.reason}")
+            }
+        }
+    }
+
+    /**
+     * Explicit hand-off for M5-007D-02B: Connection will take these verified credentials to send
+     * AUTH before HELLO. Returns null when no verified Token is loaded, so an invalid Token can
+     * never reach the connection layer.
+     */
+    internal fun verifiedSessionCredentials(): SessionCredentials? = sessionCredentials
+
+    /** Current Token-load state (diagnostics / next-phase gating). */
+    internal fun sessionAuthInput(): SessionAuthInput = sessionInput
 
     // Surface lifecycle: decoder renders into it; connection survives surface loss.
     override fun surfaceCreated(holder: SurfaceHolder) {

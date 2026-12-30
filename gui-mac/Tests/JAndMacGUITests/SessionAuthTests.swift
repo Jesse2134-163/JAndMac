@@ -16,8 +16,13 @@ final class SessionAuthTests: XCTestCase {
     private func delivered(now: Double = 100, hostID: UInt64 = 7)
         -> (session: GuiAuthSession, attempt: TokenAttempt, generation: Int, hostID: UInt64) {
         let startedResult = started(now: now, hostID: hostID)
-        let actions = startedResult.session.handleStdoutLine("12:00:00.000 TOKEN_LOADED",
-                                                             hostInstanceID: hostID, now: now + 1)
+        let loaded = startedResult.session.handleStdoutLine("12:00:00.000 TOKEN_LOADED",
+                                                            hostInstanceID: hostID, now: now + 1)
+        XCTAssertEqual(loaded, [])
+        XCTAssertEqual(startedResult.session.currentState, .awaitingAndroidAck)
+        let actions = startedResult.session.handleAndroidAck(sessionID: startedResult.attempt.sessionID,
+                                                             generation: startedResult.attempt.generation,
+                                                             hostInstanceID: hostID, now: now + 1.1)
         XCTAssertEqual(actions, [.writeControlLine("DELIVERED")])
         XCTAssertEqual(startedResult.session.currentState, .tokenDelivered)
         return startedResult
@@ -54,19 +59,28 @@ final class SessionAuthTests: XCTestCase {
         XCTAssertEqual(session.currentState, .deliveringToken)
     }
 
-    // 4
-    func testValidHostLoadAckSendsDelivered() throws {
+    // 4 (M5-007D-02A): TOKEN_LOADED only means Host loaded the Token; it never sends DELIVERED.
+    func testValidHostLoadAckWaitsForAndroidAckBeforeDelivered() throws {
         let first = started(now: 10, hostID: 9)
         let acts = first.session.handleStdoutLine("12:34:56.789 TOKEN_LOADED",
                                                   hostInstanceID: first.hostID, now: 11)
-        XCTAssertEqual(acts, [.writeControlLine("DELIVERED")])
+        XCTAssertEqual(acts, [])
+        XCTAssertEqual(first.session.currentState, .awaitingAndroidAck)
+        let ack = first.session.handleAndroidAck(sessionID: first.attempt.sessionID,
+                                                 generation: first.attempt.generation,
+                                                 hostInstanceID: first.hostID, now: 11.5)
+        XCTAssertEqual(ack, [.writeControlLine("DELIVERED")])
         XCTAssertEqual(first.session.currentState, .tokenDelivered)
 
         // Bare status line (injected statusLog / tests) is also accepted.
         let session = GuiAuthSession()
         let attempt = try session.startNewSession(now: 1).get()
         _ = session.hostStarted(generation: attempt.generation, hostInstanceID: 4, now: 1)
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 4, now: 2),
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 4, now: 2), [])
+        XCTAssertEqual(session.currentState, .awaitingAndroidAck)
+        XCTAssertEqual(session.handleAndroidAck(sessionID: attempt.sessionID,
+                                                generation: attempt.generation,
+                                                hostInstanceID: 4, now: 3),
                        [.writeControlLine("DELIVERED")])
     }
 
@@ -111,6 +125,11 @@ final class SessionAuthTests: XCTestCase {
                                                             generation: current.generation,
                                                             sessionID: current.sessionID, now: 103)
         XCTAssertEqual(againExplicit, [])
+        let duplicateAndroidAck = result.session.handleAndroidAck(sessionID: current.sessionID,
+                                                                  generation: current.generation,
+                                                                  hostInstanceID: result.hostID,
+                                                                  now: 103.5)
+        XCTAssertEqual(duplicateAndroidAck, [])
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
     }
 
@@ -199,7 +218,11 @@ final class SessionAuthTests: XCTestCase {
         XCTAssertEqual(stale, [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
         XCTAssertEqual(result.session.currentAttempt, newAttempt)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 103),
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 103), [])
+        XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
+        XCTAssertEqual(result.session.handleAndroidAck(sessionID: newAttempt.sessionID,
+                                                       generation: newAttempt.generation,
+                                                       hostInstanceID: result.hostID, now: 104),
                        [.writeControlLine("DELIVERED")])
     }
 
@@ -291,8 +314,12 @@ final class SessionAuthTests: XCTestCase {
         XCTAssertEqual(first.count, 2)
         XCTAssertEqual(result.session.currentState, .deliveringToken)
         let gen2 = result.session.currentGeneration
-        // Deliver the new token.
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 102),
+        // Deliver the new token (Host load ACK, then Android read ACK).
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 102), [])
+        let gen2Attempt = result.session.currentAttempt!
+        XCTAssertEqual(result.session.handleAndroidAck(sessionID: gen2Attempt.sessionID,
+                                                       generation: gen2Attempt.generation,
+                                                       hostInstanceID: result.hostID, now: 102.5),
                        [.writeControlLine("DELIVERED")])
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
         // Second failure must not redeliver again even though generation changed.
@@ -309,6 +336,10 @@ final class SessionAuthTests: XCTestCase {
         let result = delivered(now: 100)
         _ = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: result.hostID, now: 101)
         _ = result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 102)
+        let secondAttempt = result.session.currentAttempt!
+        _ = result.session.handleAndroidAck(sessionID: secondAttempt.sessionID,
+                                            generation: secondAttempt.generation,
+                                            hostInstanceID: result.hostID, now: 102.5)
         let exhausted = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: result.hostID, now: 103)
         XCTAssertEqual(exhausted, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
         guard case .failed = result.session.currentState else { return XCTFail("expected failed") }
@@ -320,7 +351,11 @@ final class SessionAuthTests: XCTestCase {
                                                       hostInstanceID: 21, now: 200)
         XCTAssertEqual(startActions, [.writeTokenLine(newAttempt.token.hex)])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 21, now: 201),
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 21, now: 201), [])
+        let newStartAttempt = result.session.currentAttempt!
+        XCTAssertEqual(result.session.handleAndroidAck(sessionID: newStartAttempt.sessionID,
+                                                       generation: newStartAttempt.generation,
+                                                       hostInstanceID: 21, now: 201.5),
                        [.writeControlLine("DELIVERED")])
         // Redelivery is available again for the new start().
         let redelivery = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
@@ -390,5 +425,139 @@ final class SessionAuthTests: XCTestCase {
         XCTAssertNil(HostStatusParser.parse("12:34:56.789 waiting for the phone"))
         XCTAssertNil(HostStatusParser.parse("plain text"))
         XCTAssertEqual(HostStatusParser.parse("SESSION_ONLINE"), .sessionOnline)
+    }
+
+    // MARK: M5-007D-02A Android ACK gate
+
+    // 1: TOKEN_LOADED never sends DELIVERED immediately.
+    func testTokenLoadedDoesNotSendDeliveredAndEntersAwaitingAndroidAck() {
+        let result = started(now: 100)
+        let actions = result.session.handleStdoutLine("TOKEN_LOADED",
+                                                      hostInstanceID: result.hostID, now: 101)
+        XCTAssertEqual(actions, [])
+        XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
+        XCTAssertTrue(result.session.isActive)
+        XCTAssertNotEqual(result.session.currentState, .tokenDelivered)
+    }
+
+    // 2 + 3: matching ACK sends DELIVERED exactly once; duplicates are idempotent.
+    func testMatchingAndroidAckSendsDeliveredAndDuplicateIsIdempotent() {
+        let result = started(now: 100)
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+                                                       hostInstanceID: result.hostID, now: 101), [])
+        let first = result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
+                                                    generation: result.attempt.generation,
+                                                    hostInstanceID: result.hostID, now: 102)
+        XCTAssertEqual(first, [.writeControlLine("DELIVERED")])
+        XCTAssertEqual(result.session.currentState, .tokenDelivered)
+        let second = result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
+                                                     generation: result.attempt.generation,
+                                                     hostInstanceID: result.hostID, now: 103)
+        XCTAssertEqual(second, [])
+        XCTAssertEqual(result.session.currentState, .tokenDelivered)
+    }
+
+    // 4: old generation ACK is ignored.
+    func testOldGenerationAndroidAckIsIgnored() throws {
+        let session = GuiAuthSession()
+        let old = try session.startNewSession(now: 0).get()
+        _ = session.hostStarted(generation: old.generation, hostInstanceID: 5, now: 0)
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 5, now: 1), [])
+        let next = try session.startNewSession(now: 2).get()
+        _ = session.hostStarted(generation: next.generation, hostInstanceID: 5, now: 2)
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 5, now: 3), [])
+        let stale = session.handleAndroidAck(sessionID: old.sessionID, generation: old.generation,
+                                             hostInstanceID: 5, now: 4)
+        XCTAssertEqual(stale, [])
+        XCTAssertEqual(session.currentState, .awaitingAndroidAck)
+    }
+
+    // 5: wrong sessionID ACK is ignored.
+    func testAndroidAckWithWrongSessionIDIsIgnored() {
+        let result = started(now: 100)
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+                                                       hostInstanceID: result.hostID, now: 101), [])
+        let wrongSID = result.attempt.sessionID == "0000000000000000" ? "1111111111111111" : "0000000000000000"
+        let actions = result.session.handleAndroidAck(sessionID: wrongSID,
+                                                      generation: result.attempt.generation,
+                                                      hostInstanceID: result.hostID, now: 102)
+        XCTAssertEqual(actions, [])
+        XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
+    }
+
+    // 6: wrong hostInstanceID ACK is ignored.
+    func testAndroidAckWithWrongHostInstanceIDIsIgnored() {
+        let result = started(now: 100, hostID: 7)
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+                                                       hostInstanceID: 7, now: 101), [])
+        let wrongHost = result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
+                                                        generation: result.attempt.generation,
+                                                        hostInstanceID: 8, now: 102)
+        XCTAssertEqual(wrongHost, [])
+        XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
+        let rightHost = result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
+                                                        generation: result.attempt.generation,
+                                                        hostInstanceID: 7, now: 103)
+        XCTAssertEqual(rightHost, [.writeControlLine("DELIVERED")])
+    }
+
+    // 7: ACK timeout (10 s) fails the attempt and requests Host invalidation/stop.
+    func testAndroidAckTimesOutAfter10Seconds() {
+        let result = started(now: 100)
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+                                                       hostInstanceID: result.hostID, now: 101), [])
+        XCTAssertTrue(result.session.armAndroidAckTimeout(generation: result.attempt.generation, now: 102))
+        XCTAssertEqual(result.session.tick(now: 111.999), [])
+        XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
+        let actions = result.session.tick(now: 112.0)
+        XCTAssertEqual(actions, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
+        XCTAssertEqual(result.session.currentState, .failed("等待手机端确认会话凭据超时"))
+        XCTAssertNil(result.session.currentAttempt)
+    }
+
+    // 8: late ACK after stop is ignored.
+    func testLateAndroidAckAfterStopIsIgnored() {
+        let result = started(now: 100)
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+                                                       hostInstanceID: result.hostID, now: 101), [])
+        let stop = result.session.beginStop(now: 102)
+        XCTAssertEqual(stop, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
+        result.session.finishStop()
+        let late = result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
+                                                   generation: result.attempt.generation,
+                                                   hostInstanceID: result.hostID, now: 103)
+        XCTAssertEqual(late, [])
+        XCTAssertEqual(result.session.currentState, .stopped)
+    }
+
+    // 9: after Token redelivery, the old attempt's ACK cannot affect the new attempt.
+    func testAndroidAckAfterTokenRedeliveryDoesNotAffectNewAttempt() {
+        let result = delivered(now: 100)
+        let redelivery = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
+                                                         hostInstanceID: result.hostID, now: 102)
+        XCTAssertEqual(redelivery.first, .writeControlLine("INVALIDATE"))
+        let newAttempt = result.session.currentAttempt!
+        XCTAssertNotEqual(newAttempt.generation, result.generation)
+
+        // Old ACK while the new Token is still being delivered to the Host.
+        XCTAssertEqual(result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
+                                                       generation: result.attempt.generation,
+                                                       hostInstanceID: result.hostID, now: 103), [])
+        XCTAssertEqual(result.session.currentState, .deliveringToken)
+
+        // New Host load ACK; old ACK must still be ignored while awaiting the new Android ACK.
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+                                                       hostInstanceID: result.hostID, now: 104), [])
+        XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
+        XCTAssertEqual(result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
+                                                       generation: result.attempt.generation,
+                                                       hostInstanceID: result.hostID, now: 105), [])
+        XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
+        // Only the new attempt's ACK sends DELIVERED.
+        XCTAssertEqual(result.session.handleAndroidAck(sessionID: newAttempt.sessionID,
+                                                       generation: newAttempt.generation,
+                                                       hostInstanceID: result.hostID, now: 106),
+                       [.writeControlLine("DELIVERED")])
+        XCTAssertEqual(result.session.currentState, .tokenDelivered)
     }
 }

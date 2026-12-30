@@ -281,9 +281,18 @@ final class RealHostRedeliveryTests: XCTestCase {
                     let portText = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
                     return UInt16(portText)
                 }()
-                // Only stdout status lines drive the GUI state machine.
-                let actions = auth.handleStdoutLine(line, hostInstanceID: proc.instanceID, now: GuiClock.now())
-                let events = state.noteStatus(HostStatusParser.parse(line), parsedPort: parsedPort)
+                // Only stdout status lines drive the GUI state machine. TOKEN_LOADED only
+                // moves to awaitingAndroidAck; this test simulates the Android ACK for the
+                // current attempt so the state machine emits DELIVERED to the real Host.
+                let status = HostStatusParser.parse(line)
+                var actions = auth.handleStdoutLine(line, hostInstanceID: proc.instanceID, now: GuiClock.now())
+                if status == .tokenLoaded, let current = auth.currentAttempt {
+                    actions += auth.handleAndroidAck(sessionID: current.sessionID,
+                                                     generation: current.generation,
+                                                     hostInstanceID: proc.instanceID,
+                                                     now: GuiClock.now())
+                }
+                let events = state.noteStatus(status, parsedPort: parsedPort)
                 apply(actions)
                 if events.listening { listening.fulfill() }
                 if events.secondTokenLoaded { tokenBLoaded.fulfill() }

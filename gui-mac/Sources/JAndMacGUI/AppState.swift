@@ -409,6 +409,12 @@ final class AppState: ObservableObject {
 
     private func runStart(attempt: Int, host: URL, adb: URL, apk: URL, serial: String, settings: StreamSettings, mirror: Bool) {
         guard isCurrent(attempt) else { return }
+        // New session: clear stale remote Token/ACK files before anything else, so a Host start
+        // failure can never leave a previous session's Token file behind on the device.
+        if let warning = removeRemoteSessionFilesWarning(adb: adb, serial: serial) {
+            postLog(attempt, .warning, warning)
+        }
+        guard isCurrent(attempt) else { return }
         guard let perms = PermissionsProbe.probe(hostBinary: host) else {
             finishStartFailure(attempt, "无法运行 JAndMac Host 自检")
             return
@@ -515,6 +521,17 @@ final class AppState: ObservableObject {
         }
         guard isCurrent(attempt) else { abortStart(proc: proc, adb: adb, serial: serial); return }
 
+        // Deliver the Token file to the app-specific external directory BEFORE launching the
+        // phone app: MainActivity.onCreate reads/validates/deletes it and writes the ACK. The
+        // local 0600 temp file is always deleted (success and failure paths).
+        postPhase(attempt, "正在向手机端交付会话凭据…")
+        let pushed = pushTokenFileToAndroid(attempt: attempt, adb: adb, serial: serial)
+        if case .failed(let message) = pushed {
+            finishStartFailure(attempt, message, proc: proc, adb: adb, serial: serial)
+            return
+        }
+        guard isCurrent(attempt) else { abortStart(proc: proc, adb: adb, serial: serial); return }
+
         postPhase(attempt, "正在启动手机端…")
         do {
             try DeviceManager.launchApp(adb: adb, serial: serial)
@@ -524,6 +541,15 @@ final class AppState: ObservableObject {
         }
         guard isCurrent(attempt) else { abortStart(proc: proc, adb: adb, serial: serial); return }
 
+        // ADB push success never counts as delivery: poll the Android ACK (250 ms, max 10 s),
+        // verify it against this attempt, remove the remote ACK, and only then let SessionAuth
+        // send DELIVERED to the Host.
+        let ackResult = waitForAndroidAck(attempt: attempt, adb: adb, serial: serial, proc: proc)
+        if case .failed(let message) = ackResult {
+            finishStartFailure(attempt, message, proc: proc, adb: adb, serial: serial)
+            return
+        }
+
         // Do NOT set .running here: AUTH_OK only means authenticated; .running awaits
         // SESSION_ONLINE (HELLO + display + stream all up) from the Host stdout status line.
         DispatchQueue.main.sync {
@@ -532,6 +558,120 @@ final class AppState: ObservableObject {
             self.syncPhaseFromAuth(proc: proc)
         }
         postPhase(attempt, "等待手机端认证…")
+    }
+
+    private enum AndroidAckOutcome {
+        case confirmed
+        case failed(String)
+    }
+
+    private enum TokenPushOutcome {
+        case pushed
+        case failed(String)
+    }
+
+    /// Creates the local 0600 Token file, pushes it to the fixed Android app path and deletes
+    /// the local temp file in both success and failure paths.
+    private func pushTokenFileToAndroid(attempt: Int, adb: URL, serial: String) -> TokenPushOutcome {
+        guard isCurrent(attempt) else { return .failed("会话已取消") }
+        guard var current = auth.currentAttempt, current.generation == attempt else {
+            return .failed("会话凭据状态异常")
+        }
+        defer { current.token.zeroize() }
+        do {
+            try TokenFileTransfer.withLocalTokenFile(sessionID: current.sessionID, token: current.token) { localURL in
+                try DeviceManager.pushTokenFile(adb: adb, serial: serial, localPath: localURL.path)
+            }
+            return .pushed
+        } catch {
+            return .failed("无法向手机端交付会话凭据：\(error.localizedDescription)")
+        }
+    }
+
+    /// Polls the Android ACK every 250 ms for up to 10 s, strictly validates it against the
+    /// current attempt's sessionID/generation/Host instance, removes the remote ACK, and only
+    /// then notifies SessionAuth (which returns the DELIVERED control action).
+    private func waitForAndroidAck(attempt: Int, adb: URL, serial: String, proc: HostProcess) -> AndroidAckOutcome {
+        guard isCurrent(attempt) else { return .failed("会话已取消") }
+        guard var current = auth.currentAttempt, current.generation == attempt else {
+            return .failed("会话凭据状态异常")
+        }
+        defer { current.token.zeroize() }
+        let sessionID = current.sessionID
+
+        DispatchQueue.main.sync {
+            guard self.isCurrent(attempt), self.hostProcess === proc else { return }
+            _ = self.auth.armAndroidAckTimeout(generation: attempt, now: self.now())
+            self.syncPhaseFromAuth(proc: proc)
+        }
+
+        let result = SessionAckPoller.wait(
+            adb: adb, serial: serial, sessionID: sessionID,
+            isCancelled: { [weak self] in
+                guard let self else { return true }
+                if !self.isCurrent(attempt) { return true }
+                switch self.auth.currentState {
+                case .stopped, .stopping, .failed:
+                    return true
+                default:
+                    return false
+                }
+            })
+
+        switch result {
+        case .cancelled: return .failed("等待手机端确认会话凭据已取消")
+        case .timeout: return .failed("等待手机端确认会话凭据超时")
+        case .mismatch: return .failed("手机端会话确认信息不匹配")
+        case .readFailed: return .failed("读取手机端会话确认信息失败")
+        case .confirmed: break
+        }
+
+        // Verified ACK: delete the remote ACK before notifying SessionAuth. Cleanup failures are
+        // reported with non-sensitive details and never silently treated as success.
+        if let warning = removeRemoteSessionFilesWarning(adb: adb, serial: serial) {
+            postLog(attempt, .warning, warning)
+        }
+
+        var delivered = false
+        DispatchQueue.main.sync {
+            guard self.isCurrent(attempt), self.hostProcess === proc,
+                  let current = self.auth.currentAttempt, current.generation == attempt,
+                  current.sessionID == sessionID else { return }
+            let actions = self.auth.handleAndroidAck(sessionID: sessionID, generation: attempt,
+                                                     hostInstanceID: proc.instanceID, now: self.now())
+            if !actions.isEmpty {
+                self.applyAuthActions(actions, proc: proc)
+                self.syncPhaseFromAuth(proc: proc)
+                delivered = true
+            } else if self.auth.currentState == .tokenDelivered {
+                delivered = true // duplicate ACK is idempotent
+            }
+        }
+        guard delivered, isCurrent(attempt) else {
+            if !isCurrent(attempt) { return .failed("会话凭据交付状态已变化") }
+            return .failed("无法确认手机端读取会话凭据")
+        }
+        return .confirmed
+    }
+
+    /// Removes remote session files; returns a non-sensitive warning on failure instead of
+    /// pretending cleanup succeeded.
+    private func removeRemoteSessionFilesWarning(adb: URL, serial: String) -> String? {
+        do {
+            try DeviceManager.removeSessionFiles(adb: adb, serial: serial)
+            return nil
+        } catch {
+            return "清理手机端会话文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func logCleanupWarning(_ warning: String?) {
+        guard let warning else { return }
+        if Thread.isMainThread {
+            appendLog(.warning, warning)
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.appendLog(.warning, warning) }
+        }
     }
 
     /// Blocks the background start sequence until the Host load ACK moves the state machine out
@@ -544,7 +684,7 @@ final class AppState: ObservableObject {
             switch auth.currentState {
             case .deliveringToken, .startingHost:
                 break
-            case .tokenDelivered, .authenticating, .authenticated, .sessionOnline:
+            case .awaitingAndroidAck, .tokenDelivered, .authenticating, .authenticated, .sessionOnline:
                 return true
             case .failed, .stopped, .stopping:
                 return false
@@ -574,10 +714,12 @@ final class AppState: ObservableObject {
         let adb = resources.adb
         phase = .stopping
         bg.async { [weak self] in
-            if let adb, !serial.isEmpty { DeviceManager.cleanup(adb: adb, serial: serial) }
+            var warning: String?
+            if let adb, !serial.isEmpty { warning = DeviceManager.cleanup(adb: adb, serial: serial) }
             proc?.stop(timeout: 4)
             DispatchQueue.main.async {
                 guard let self else { return }
+                if let warning { self.appendLog(.warning, warning) }
                 self.auth.finishStop()
                 self.lastSyncedAuthState = self.auth.currentState
                 if self.phase == .stopping {
@@ -601,7 +743,9 @@ final class AppState: ObservableObject {
         stopAuthTimer()
         let serial = activeSerial.isEmpty ? (currentDevice?.serial ?? "") : activeSerial
         if let adb = resources.adb, !serial.isEmpty {
-            DeviceManager.cleanup(adb: adb, serial: serial)
+            if let warning = DeviceManager.cleanup(adb: adb, serial: serial) {
+                appendLog(.warning, warning)
+            }
         }
         proc?.stop(timeout: 3)
         auth.finishStop()
@@ -662,6 +806,8 @@ final class AppState: ObservableObject {
             break
         case .deliveringToken:
             if phase != .stopping && phase != .running { phase = .starting("正在交付会话凭据…") }
+        case .awaitingAndroidAck:
+            if phase != .stopping && phase != .running { phase = .starting("正在等待手机端确认会话凭据…") }
         case .tokenDelivered:
             if phase != .stopping && phase != .running { phase = .starting("等待手机端认证…") }
         case .authenticating:
@@ -692,7 +838,14 @@ final class AppState: ObservableObject {
         stopAuthTimer()
         let adb = resources.adb
         let serial = activeSerial
-        if let adb, !serial.isEmpty { bg.async { DeviceManager.cleanup(adb: adb, serial: serial) } }
+        if let adb, !serial.isEmpty {
+            bg.async { [weak self] in
+                let warning = DeviceManager.cleanup(adb: adb, serial: serial)
+                if let warning {
+                    DispatchQueue.main.async { self?.appendLog(.warning, warning) }
+                }
+            }
+        }
         if let proc { bg.async { proc.stop(timeout: 3) } }
     }
 
@@ -728,12 +881,15 @@ final class AppState: ObservableObject {
                 applyAuthActions(actions.filter { $0 != .stopHost }, proc: proc, allowStopHost: false)
             }
         }
+        var warning: String?
         if let adb, let serial, !serial.isEmpty {
-            DeviceManager.cleanup(adb: adb, serial: serial)
+            warning = DeviceManager.cleanup(adb: adb, serial: serial)
         }
         proc?.stop(timeout: 3)
         DispatchQueue.main.async { [weak self] in
-            guard let self, wasCurrent else { return }
+            guard let self else { return }
+            if let warning { self.appendLog(.warning, warning) }
+            guard wasCurrent else { return }
             if let proc, self.hostProcess === proc { self.hostProcess = nil }
             if case .failed = self.phase { return }
             guard self.auth.currentState == .failed(message) else { return }
@@ -745,7 +901,10 @@ final class AppState: ObservableObject {
     }
 
     private func abortStart(proc: HostProcess?, adb: URL?, serial: String) {
-        if let adb, !serial.isEmpty { DeviceManager.cleanup(adb: adb, serial: serial) }
+        if let adb, !serial.isEmpty {
+            let warning = DeviceManager.cleanup(adb: adb, serial: serial)
+            logCleanupWarning(warning)
+        }
         proc?.stop(timeout: 2)
     }
 

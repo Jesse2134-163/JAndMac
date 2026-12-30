@@ -79,6 +79,9 @@ enum GuiAuthState: Equatable {
     case stopped
     case startingHost
     case deliveringToken
+    /// Host confirmed `TOKEN_LOADED`; waiting until Android has read, validated and deleted the
+    /// delivered Token file and written its ACK. `DELIVERED` is not sent in this state.
+    case awaitingAndroidAck
     case tokenDelivered
     case authenticating
     case authenticated
@@ -175,6 +178,7 @@ final class GuiAuthSession {
     private var state: GuiAuthState = .stopped
     private var attempt: TokenAttempt?
     private var deliveryDeadline: Double?
+    private var androidAckDeadline: Double?
     private var ttlDeadline: Double?
     private var sessionOnlineDeadline: Double?
     /// Per-start() budget: at most one Token redelivery, never reset by generation updates.
@@ -190,7 +194,7 @@ final class GuiAuthSession {
     var isActive: Bool {
         lock.lock(); defer { lock.unlock() }
         switch state {
-        case .startingHost, .deliveringToken, .tokenDelivered, .authenticating, .authenticated:
+        case .startingHost, .deliveringToken, .awaitingAndroidAck, .tokenDelivered, .authenticating, .authenticated:
             return true
         case .stopped, .stopping, .sessionOnline, .failed:
             return false
@@ -210,6 +214,7 @@ final class GuiAuthSession {
         zeroAttemptLocked()
         generation += 1
         deliveryDeadline = nil
+        androidAckDeadline = nil
         ttlDeadline = nil
         sessionOnlineDeadline = nil
         redeliveryUsed = false
@@ -270,11 +275,14 @@ final class GuiAuthSession {
         case .tcpConnected, .tokenInvalid, .tokenDelivered, .tokenInvalidated, .sessionStopped:
             return []
         case .tokenLoaded:
-            // Valid Host load ACK. Duplicate ACKs are idempotent.
+            // Host load ACK only: the Token is loaded on the Host, but DELIVERED must wait until
+            // Android has read/deleted its Token file and written a matching ACK. Duplicates are
+            // idempotent and never re-send anything.
             guard state == .deliveringToken else { return [] }
             deliveryDeadline = nil
-            state = .tokenDelivered
-            return [.writeControlLine("DELIVERED")]
+            androidAckDeadline = nil
+            state = .awaitingAndroidAck
+            return []
         case .authenticating:
             // Token must already be delivered before AUTHENTICATING is accepted.
             guard state == .tokenDelivered else { return [] }
@@ -311,7 +319,7 @@ final class GuiAuthSession {
 
     private var isTokenLifecycleState: Bool {
         switch state {
-        case .startingHost, .deliveringToken, .tokenDelivered, .authenticating:
+        case .startingHost, .deliveringToken, .awaitingAndroidAck, .tokenDelivered, .authenticating:
             return true
         default:
             return false
@@ -357,6 +365,40 @@ final class GuiAuthSession {
         }
     }
 
+    /// Confirmation from the GUI delivery path that Android has read, validated and deleted the
+    /// Token file and written an ACK matching this attempt (`sessionID`, `generation`,
+    /// `hostInstanceID`). Only this valid ACK transitions to `tokenDelivered` and returns
+    /// `DELIVERED`; duplicates are idempotent, stale/mismatched ACKs are ignored.
+    func handleAndroidAck(sessionID: String, generation: Int, hostInstanceID: UInt64,
+                          now: Double) -> [AuthAction] {
+        lock.lock(); defer { lock.unlock() }
+        guard let current = attempt, current.generation == generation,
+              self.generation == generation, current.sessionID == sessionID,
+              current.hostInstanceID == hostInstanceID else { return [] }
+        switch state {
+        case .awaitingAndroidAck:
+            androidAckDeadline = nil
+            state = .tokenDelivered
+            return [.writeControlLine("DELIVERED")]
+        case .tokenDelivered, .authenticating, .authenticated, .sessionOnline:
+            // Duplicate ACK: idempotent, never re-send DELIVERED.
+            return []
+        default:
+            return []
+        }
+    }
+
+    /// Arms the bounded wait (default 10 s) for Android's Token-read ACK once polling starts
+    /// (after APK install / push / app launch).
+    @discardableResult
+    func armAndroidAckTimeout(generation: Int, now: Double, timeout: Double? = nil) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let current = attempt, current.generation == generation, self.generation == generation else { return false }
+        guard state == .awaitingAndroidAck else { return false }
+        androidAckDeadline = now + (timeout ?? timeouts.tokenDeliveryTimeout)
+        return true
+    }
+
     /// Arms the bounded wait for SESSION_ONLINE after the phone app has been launched.
     @discardableResult
     func armSessionOnlineTimeout(generation: Int, now: Double, timeout: Double? = nil) -> Bool {
@@ -381,6 +423,14 @@ final class GuiAuthSession {
         case .startingHost:
             if let ttl = ttlDeadline, now >= ttl {
                 return failLocked(reason: "会话凭据已过期", now: now)
+            }
+            return []
+        case .awaitingAndroidAck:
+            if let ttl = ttlDeadline, now >= ttl {
+                return failLocked(reason: "会话凭据已过期", now: now)
+            }
+            if let deadline = androidAckDeadline, now >= deadline {
+                return failLocked(reason: "等待手机端确认会话凭据超时", now: now)
             }
             return []
         case .deliveringToken:
@@ -433,6 +483,7 @@ final class GuiAuthSession {
             zeroAttemptLocked()
             generation += 1
             deliveryDeadline = nil
+            androidAckDeadline = nil
             ttlDeadline = nil
             sessionOnlineDeadline = nil
             state = .stopping
@@ -464,6 +515,7 @@ final class GuiAuthSession {
             state = .deliveringToken
             ttlDeadline = now + timeouts.tokenTTL
             deliveryDeadline = now + timeouts.tokenDeliveryTimeout
+            androidAckDeadline = nil
             sessionOnlineDeadline = nil
             return [.writeControlLine("INVALIDATE"), .writeTokenLine(token.hex)]
         } catch {
@@ -475,6 +527,7 @@ final class GuiAuthSession {
         zeroAttemptLocked()
         generation += 1
         deliveryDeadline = nil
+        androidAckDeadline = nil
         ttlDeadline = nil
         sessionOnlineDeadline = nil
         state = .failed(reason)

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct DeviceScanResult {
@@ -17,6 +18,9 @@ enum DeviceError: LocalizedError {
     case installFailed(String)
     case reverseFailed(String)
     case launchFailed(String)
+    case tokenPushFailed(String)
+    case sessionAckFailed(String)
+    case sessionCleanupFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +28,9 @@ enum DeviceError: LocalizedError {
         case .installFailed(let text): return "APK 安装失败：\(text)"
         case .reverseFailed(let text): return "adb reverse 失败：\(text)"
         case .launchFailed(let text): return "启动手机端失败：\(text)"
+        case .tokenPushFailed(let text): return "推送会话凭据失败：\(text)"
+        case .sessionAckFailed(let text): return "读取手机端确认失败：\(text)"
+        case .sessionCleanupFailed(let text): return "清理手机端会话文件失败：\(text)"
         }
     }
 }
@@ -32,6 +39,13 @@ enum DeviceManager {
     static let package = "dev.jandmac"
     static let activity = "dev.jandmac/.MainActivity"
     static let defaultPort = 27183
+
+    // Frozen M5-007D remote session paths (app-specific external dir). Fixed constants only;
+    // no user input is ever interpolated into adb arguments or shell commands.
+    static let appFilesDir = "/sdcard/Android/data/dev.jandmac/files"
+    static let sessionTokenPath = appFilesDir + "/.jandmac-session"
+    static let sessionAckPath = appFilesDir + "/.jandmac-session.ack"
+    static let sessionRetryExhaustedPath = appFilesDir + "/.jandmac-session.retry-exhausted"
 
     private static func compact(_ result: ShellResult) -> String {
         let text = result.combined.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,11 +179,209 @@ enum DeviceManager {
         _ = try? Shell.run(adb.path, ["-s", serial, "shell", "am", "force-stop", package], timeout: 6)
     }
 
+    /// Pushes the local Token file to the fixed Android app-specific path. A successful exit
+    /// only means adb copied the bytes; it never substitutes for the Android ACK.
+    static func pushTokenFile(adb: URL, serial: String, localPath: String) throws {
+        guard !serial.isEmpty else { throw DeviceError.tokenPushFailed("设备序列号为空") }
+        guard !localPath.isEmpty, FileManager.default.fileExists(atPath: localPath) else {
+            throw DeviceError.tokenPushFailed("本地凭据文件不存在")
+        }
+        // The app-specific external directory may not exist on a fresh install; fixed path only.
+        _ = try? runAdb(adb, ["-s", serial, "shell", "mkdir", "-p", appFilesDir], timeout: 8)
+        let result = try runAdb(adb, ["-s", serial, "push", localPath, sessionTokenPath], timeout: 20)
+        guard result.status == 0 else {
+            throw DeviceError.tokenPushFailed(compact(result))
+        }
+    }
+
+    /// Reads the raw ACK file content, or nil when the file does not exist yet (poll again).
+    /// Any other adb failure is thrown so the caller fails instead of pretending an absent ACK.
+    static func readSessionAck(adb: URL, serial: String) throws -> String? {
+        guard !serial.isEmpty else { throw DeviceError.sessionAckFailed("设备序列号为空") }
+        let result = try runAdb(adb, ["-s", serial, "shell", "cat", sessionAckPath], timeout: 8)
+        if result.status == 0 { return result.stdout }
+        let text = compact(result)
+        let lower = text.lowercased()
+        if lower.contains("no such file") || lower.contains("does not exist") || lower.contains("not found") {
+            return nil
+        }
+        throw DeviceError.sessionAckFailed(text)
+    }
+
+    /// Removes Token/ACK/reserved retry-exhausted files from the fixed remote path.
+    /// Throws on non-zero adb exit; callers log the non-sensitive error and never claim success.
+    static func removeSessionFiles(adb: URL, serial: String) throws {
+        guard !serial.isEmpty else { throw DeviceError.sessionCleanupFailed("设备序列号为空") }
+        let result = try runAdb(adb, ["-s", serial, "shell", "rm", "-f",
+                                      sessionTokenPath, sessionAckPath, sessionRetryExhaustedPath], timeout: 8)
+        guard result.status == 0 else {
+            throw DeviceError.sessionCleanupFailed(compact(result))
+        }
+    }
+
     /// Best-effort cleanup after an unexpected host exit / disconnect.
-    static func cleanup(adb: URL, serial: String, port: Int = defaultPort) {
-        guard !serial.isEmpty else { return }
+    /// Returns a non-sensitive warning when remote session files could not be removed, nil otherwise.
+    @discardableResult
+    static func cleanup(adb: URL, serial: String, port: Int = defaultPort) -> String? {
+        guard !serial.isEmpty else { return nil }
         forceStop(adb: adb, serial: serial)
         removeReverse(adb: adb, serial: serial, port: port)
+        do {
+            try removeSessionFiles(adb: adb, serial: serial)
+            return nil
+        } catch {
+            return "清理手机端会话文件失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+/// Strict ACK validation: ACK content must be exactly `sessionID + "\n"`.
+enum SessionAckValidator {
+    static func matches(_ ack: String, sessionID: String) -> Bool {
+        guard TokenFileTransfer.isValidSessionID(sessionID) else { return false }
+        return ack == sessionID + "\n"
+    }
+}
+
+enum SessionAckPollResult: Equatable {
+    case confirmed
+    case timeout
+    case cancelled
+    case mismatch
+    case readFailed(String)
+}
+
+/// Polls the Android ACK file every 250 ms up to 10 s using the monotonic clock.
+enum SessionAckPoller {
+    static let interval: TimeInterval = 0.25
+    static let timeout: TimeInterval = 10
+
+    static func wait(adb: URL, serial: String, sessionID: String,
+                     timeout: TimeInterval = SessionAckPoller.timeout,
+                     interval: TimeInterval = SessionAckPoller.interval,
+                     clock: () -> Double = GuiClock.now,
+                     isCancelled: () -> Bool = { false }) -> SessionAckPollResult {
+        let deadline = clock() + timeout
+        while true {
+            if isCancelled() { return .cancelled }
+            do {
+                if let raw = try DeviceManager.readSessionAck(adb: adb, serial: serial) {
+                    return SessionAckValidator.matches(raw, sessionID: sessionID) ? .confirmed : .mismatch
+                }
+            } catch {
+                return .readFailed(error.localizedDescription)
+            }
+            let remaining = deadline - clock()
+            if remaining <= 0 { return .timeout }
+            let sleepSeconds = min(max(interval, 0.001), remaining)
+            usleep(useconds_t(sleepSeconds * 1_000_000))
+        }
+    }
+}
+
+enum TokenFileTransferError: LocalizedError {
+    case invalidSessionID
+    case localFileFailed(String)
+    case localCleanupFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSessionID: return "会话标识无效"
+        case .localFileFailed(let text): return "无法创建本地会话凭据文件：\(text)"
+        case .localCleanupFailed(let text): return "无法删除本地会话凭据文件：\(text)"
+        }
+    }
+}
+
+/// Local 0600 temporary Token file handling. Token contents never enter argv, env vars, logs or
+/// error strings; only the file path is passed to `adb push`.
+enum TokenFileTransfer {
+    static let localFileMode: mode_t = 0o600
+
+    static func isValidSessionID(_ sessionID: String) -> Bool {
+        let utf8 = Array(sessionID.utf8)
+        guard utf8.count == 16 else { return false }
+        return utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    }
+
+    /// Creates a fresh local file with mode 0600 holding the strict two-line Token format
+    /// (`sessionID\n` + `tokenHex\n`). The transient byte buffer is zeroed before return.
+    static func createLocalTokenFile(sessionID: String, token: SessionToken) throws -> URL {
+        guard isValidSessionID(sessionID) else { throw TokenFileTransferError.invalidSessionID }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jandmac-token-\(UUID().uuidString).tmp")
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(82)
+        bytes.append(contentsOf: sessionID.utf8)
+        bytes.append(0x0A)
+        bytes.append(contentsOf: token.hex.utf8)
+        bytes.append(0x0A)
+        defer {
+            for i in bytes.indices { bytes[i] = 0 }
+            bytes.removeAll(keepingCapacity: false)
+        }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, localFileMode)
+        guard fd >= 0 else {
+            throw TokenFileTransferError.localFileFailed(String(cString: strerror(errno)))
+        }
+        _ = fchmod(fd, localFileMode)
+        let writeOK: Bool = bytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.write(fd, base + sent, raw.count - sent)
+                if n > 0 {
+                    sent += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        var failureText: String?
+        if !writeOK {
+            failureText = String(cString: strerror(errno))
+        } else if fsync(fd) != 0 {
+            failureText = String(cString: strerror(errno))
+        }
+        close(fd)
+        if let failureText {
+            try? removeLocalTokenFile(url)
+            throw TokenFileTransferError.localFileFailed(failureText)
+        }
+        return url
+    }
+
+    /// Deletes the local temporary Token file; no-op when it is already gone.
+    static func removeLocalTokenFile(_ url: URL) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            throw TokenFileTransferError.localCleanupFailed(error.localizedDescription)
+        }
+    }
+
+    /// Runs `body` with a fresh local Token file and always deletes the file afterwards, both on
+    /// success and when `body` throws. Throws if local deletion fails after a successful body.
+    static func withLocalTokenFile<T>(sessionID: String, token: SessionToken,
+                                      _ body: (URL) throws -> T) throws -> T {
+        let url = try createLocalTokenFile(sessionID: sessionID, token: token)
+        let value: T
+        do {
+            value = try body(url)
+        } catch {
+            try? removeLocalTokenFile(url)
+            throw error
+        }
+        do {
+            try removeLocalTokenFile(url)
+        } catch {
+            throw TokenFileTransferError.localCleanupFailed(error.localizedDescription)
+        }
+        return value
     }
 }
 
