@@ -3,6 +3,117 @@ import Foundation
 import XCTest
 @testable import JAndMacGUI
 
+/// Thread-safe holder for all state shared between the test thread and HostProcess callbacks.
+/// Every accessor locks; value-type snapshots are returned so callers can never mutate internals.
+/// No method performs I/O, waits on expectations or calls back into HostProcess while locked.
+private final class RealHostTestState {
+    struct Snapshot {
+        let stdoutLines: [String]
+        let stderrLines: [String]
+        let hostPort: UInt16?
+        let tokenLoadedCount: Int
+        let tokenDeliveredCount: Int
+        let authFailedCount: Int
+        let authOKCount: Int
+        let writeFailures: Int
+        let unknownActions: [String]
+    }
+
+    struct StatusEvents {
+        var listening = false
+        var secondTokenLoaded = false
+        var firstTokenDelivered = false
+        var secondTokenDelivered = false
+        var firstAuthFailed = false
+        var firstAuthOK = false
+    }
+
+    private let lock = NSLock()
+    private var stdoutLines: [String] = []
+    private var stderrLines: [String] = []
+    private var hostPort: UInt16?
+    private var tokenLoadedCount = 0
+    private var tokenDeliveredCount = 0
+    private var authFailedCount = 0
+    private var authOKCount = 0
+    private var writeFailures = 0
+    private var unknownActions: [String] = []
+    private var tearingDown = false
+    private var exitFulfilled = false
+
+    /// Records the stdout line and returns whether it should drive the auth state machine.
+    /// Once teardown has started, lines are still recorded for final assertions but ignored.
+    func admitStdout(_ line: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        stdoutLines.append(line)
+        return !tearingDown
+    }
+
+    func recordStderr(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        stderrLines.append(line)
+    }
+
+    /// Updates counters/port from one Host status line and reports one-shot expectation events.
+    func noteStatus(_ status: HostStatus?, parsedPort: UInt16?) -> StatusEvents {
+        lock.lock(); defer { lock.unlock() }
+        var events = StatusEvents()
+        if let parsedPort, hostPort == nil {
+            hostPort = parsedPort
+            events.listening = true
+        }
+        switch status {
+        case .tokenLoaded:
+            tokenLoadedCount += 1
+            if tokenLoadedCount == 2 { events.secondTokenLoaded = true }
+        case .tokenDelivered:
+            tokenDeliveredCount += 1
+            if tokenDeliveredCount == 1 { events.firstTokenDelivered = true }
+            if tokenDeliveredCount == 2 { events.secondTokenDelivered = true }
+        case .authFailed:
+            authFailedCount += 1
+            if authFailedCount == 1 { events.firstAuthFailed = true }
+        case .authOK:
+            authOKCount += 1
+            if authOKCount == 1 { events.firstAuthOK = true }
+        default:
+            break
+        }
+        return events
+    }
+
+    func recordWriteFailure() {
+        lock.lock(); defer { lock.unlock() }
+        writeFailures += 1
+    }
+
+    func recordUnknownAction(_ action: String) {
+        lock.lock(); defer { lock.unlock() }
+        unknownActions.append(action)
+    }
+
+    func beginTearDown() {
+        lock.lock(); defer { lock.unlock() }
+        tearingDown = true
+    }
+
+    /// Returns true exactly once, so the exit expectation can never be over-fulfilled.
+    func claimExitFulfillment() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !exitFulfilled else { return false }
+        exitFulfilled = true
+        return true
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return Snapshot(stdoutLines: stdoutLines, stderrLines: stderrLines, hostPort: hostPort,
+                        tokenLoadedCount: tokenLoadedCount, tokenDeliveredCount: tokenDeliveredCount,
+                        authFailedCount: authFailedCount, authOKCount: authOKCount,
+                        writeFailures: writeFailures, unknownActions: unknownActions)
+    }
+}
+
 /// Real-subprocess coverage for GUI -> Host same-pipe Token redelivery.
 /// HostProcess talks to the actual `jandmac run` binary over real stdin/stdout pipes;
 /// the Host is never mocked and no test hook simulates its TokenInputReader.
@@ -130,17 +241,7 @@ final class RealHostRedeliveryTests: XCTestCase {
         let attemptA = try auth.startNewSession(now: GuiClock.now()).get()
         let proc = HostProcess()
 
-        let lock = NSLock()
-        var stdoutLines: [String] = []
-        var stderrLines: [String] = []
-        var hostPort: UInt16?
-        var tokenLoadedCount = 0
-        var tokenDeliveredCount = 0
-        var writeFailures = 0
-        var unknownActions: [String] = []
-        // Set once the scenario reached AUTH_OK: subsequent Host shutdown lines are still
-        // recorded for assertions but must not drive the GUI state machine/cleanup actions.
-        var tearingDown = false
+        let state = RealHostTestState()
 
         let listening = expectation(description: "host listening")
         let tokenADelivered = expectation(description: "Token A delivered")
@@ -150,57 +251,49 @@ final class RealHostRedeliveryTests: XCTestCase {
         let authOK = expectation(description: "AUTH_OK for Token B")
         let exited = expectation(description: "host exited")
 
+        // Performs HostProcess I/O without holding the state lock; state updates lock internally.
         func apply(_ actions: [AuthAction]) {
             for action in actions {
                 switch action {
                 case .writeTokenLine(let hex):
-                    if !proc.writeLine(hex) { writeFailures += 1 }
+                    if !proc.writeLine(hex) { state.recordWriteFailure() }
                 case .writeControlLine(let control):
-                    if !proc.writeLine(control) { writeFailures += 1 }
+                    if !proc.writeLine(control) { state.recordWriteFailure() }
                 case .closeStdin:
                     proc.closeStdin()
                 case .stopHost:
-                    unknownActions.append("unexpected stopHost during redelivery")
+                    state.recordUnknownAction("unexpected stopHost during redelivery")
                 }
             }
         }
 
         proc.onStdoutLine = { line in
-            lock.lock(); stdoutLines.append(line); lock.unlock()
-            if tearingDown { return }
-            if line.contains("listening on 127.0.0.1:"),
-               let range = line.range(of: "listening on 127.0.0.1:") {
+            guard state.admitStdout(line) else { return }
+            let parsedPort: UInt16? = {
+                guard let range = line.range(of: "listening on 127.0.0.1:") else { return nil }
                 let portText = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                if hostPort == nil, let parsed = UInt16(portText) {
-                    hostPort = parsed
-                    listening.fulfill()
-                }
-            }
+                return UInt16(portText)
+            }()
             // Only stdout status lines drive the GUI state machine.
             let actions = auth.handleStdoutLine(line, hostInstanceID: proc.instanceID, now: GuiClock.now())
+            let events = state.noteStatus(HostStatusParser.parse(line), parsedPort: parsedPort)
             apply(actions)
-            switch HostStatusParser.parse(line) {
-            case .tokenLoaded:
-                tokenLoadedCount += 1
-                if tokenLoadedCount == 2 { tokenBLoaded.fulfill() }
-            case .tokenDelivered:
-                tokenDeliveredCount += 1
-                if tokenDeliveredCount == 1 { tokenADelivered.fulfill() }
-                if tokenDeliveredCount == 2 { tokenBDelivered.fulfill() }
-            case .authFailed:
-                authFailed.fulfill()
-            case .authOK:
-                authOK.fulfill()
-            default:
-                break
-            }
+            if events.listening { listening.fulfill() }
+            if events.secondTokenLoaded { tokenBLoaded.fulfill() }
+            if events.firstTokenDelivered { tokenADelivered.fulfill() }
+            if events.secondTokenDelivered { tokenBDelivered.fulfill() }
+            if events.firstAuthFailed { authFailed.fulfill() }
+            if events.firstAuthOK { authOK.fulfill() }
         }
         proc.onStderrLine = { line in
-            lock.lock(); stderrLines.append(line); lock.unlock()
+            state.recordStderr(line)
         }
 
         try proc.start(executable: host, arguments: ["run", "--port", "0", "--no-input"], logURL: nil,
-                       onLine: { _ in }, onExit: { _ in exited.fulfill() })
+                       onLine: { _ in },
+                       onExit: { _ in
+                           if state.claimExitFulfillment() { exited.fulfill() }
+                       })
         defer { proc.stop(timeout: 3) }
 
         let startActions = auth.hostStarted(generation: attemptA.generation,
@@ -208,7 +301,8 @@ final class RealHostRedeliveryTests: XCTestCase {
         apply(startActions)
         wait(for: [listening, tokenADelivered], timeout: 20)
 
-        let port = try XCTUnwrap(hostPort, "Host never reported a listening port. stdout=\(stdoutLines)")
+        let port = try XCTUnwrap(state.snapshot().hostPort,
+                                 "Host never reported a listening port. stdout=\(state.snapshot().stdoutLines)")
 
         // A wrong token makes the Host emit AUTH_FAILED attempts=1/3; the GUI must then
         // send INVALIDATE + Token B over the same stdin pipe (its single per-start redelivery).
@@ -236,18 +330,19 @@ final class RealHostRedeliveryTests: XCTestCase {
         XCTAssertNotEqual(auth.currentState, .sessionOnline)
         XCTAssertFalse(auth.currentState.isRunning)
 
-        tearingDown = true
+        state.beginTearDown()
         proc.stop(timeout: 3)
         wait(for: [exited], timeout: 10)
 
-        lock.lock()
-        let out = stdoutLines
-        let err = stderrLines
-        lock.unlock()
+        let final = state.snapshot()
+        let out = final.stdoutLines
+        let err = final.stderrLines
 
-        XCTAssertEqual(writeFailures, 0, "stdin writes failed: \(unknownActions)")
-        XCTAssertEqual(tokenLoadedCount, 2, "Token A and Token B must each produce TOKEN_LOADED")
-        XCTAssertEqual(tokenDeliveredCount, 2, "both DELIVERED control lines must be observed")
+        XCTAssertEqual(final.writeFailures, 0, "stdin writes failed: \(final.unknownActions)")
+        XCTAssertEqual(final.tokenLoadedCount, 2, "Token A and Token B must each produce TOKEN_LOADED")
+        XCTAssertEqual(final.tokenDeliveredCount, 2, "both DELIVERED control lines must be observed")
+        XCTAssertEqual(final.authFailedCount, 1, "exactly one wrong-token AUTH_FAILED expected")
+        XCTAssertEqual(final.authOKCount, 1, "exactly one AUTH_OK expected")
         XCTAssertTrue(out.contains(where: { $0.contains("TOKEN_INVALIDATED") }),
                       "INVALIDATE must be processed by the Host before Token B loads")
         XCTAssertTrue(out.contains(where: { $0.contains("AUTH_OK") }))
