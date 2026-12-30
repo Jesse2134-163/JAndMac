@@ -143,7 +143,7 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 - `HELLO 0x01`（手机 → Mac）：`u16 version, u16 width, u16 height, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities`（v3 精确 11 字节）。
   - `capabilities bit0`：手机支持独立光标覆盖层。
   - **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，**正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺**，不存在未认证降级通道；纯协议层对 `version != 3` 返回 `UNSUPPORTED_VERSION`。不修改 ADR-0001 已 Accepted 的决策正文，不宣称未经测试的兼容性。
-  - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；当前 `35ae202` 仅按本地 `Protocol.VERSION=3` 判断布局，是已知待修复缺陷（计划 M5-007）。
+  - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；当前 `Connection.kt`（截至 `4a9732a`）仅按本地 `Protocol.VERSION=3` 判断布局，是已知待修复缺陷（计划 M5-007B 后续子阶段）；纯协议层已提供严格 v3 解析函数（M5-007B-02），但连接层尚未接入。
 - `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`；v2 无两个 pt 字段；v1 无 fps 字节。**V1 正式产品仅使用 v3 布局**，旧布局不再承诺支持。
   - `displayWpt/displayHpt` 是虚拟显示器的点尺寸（`CGDisplayBounds`），手机据此把光标按与桌面相同的比例渲染（1:1 视频时箭头 = 28×40 pt × 屏幕像素密度）。
 - `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。最小模型；codec 由当前生效的 `CONFIG` 决定，无通用 ACK；但 Android 解码器 `configure()` 失败必须通过 `ERROR` 反馈 Host（V1 目标）。
@@ -257,7 +257,7 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 
 > **历史记录（2026-12-29，OPPO OPD2413，Android 15，3392×2400）：** 已完成核心验证——光标子窗口在两个预设位置像素级对齐并可见、触摸经 `PopupWindow` 正常穿透注入（`input tap` 后 Mac 指针落在注入点）、虚拟屏一次性创建（不再有 set-mode 循环）、停止/退出清理干净。拖影的长时间人工观察、旋转/折叠等场景仍建议按清单复核。该记录的设备为 OPPO / Android 15；与下面当前探测设备（OnePlus / Android 16）不是同一环境，不能混为同一个验证结论。
 >
-> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。另：V1 目标项（AUTH、ERROR、严格校验、解码失败反馈、H.264 运行时回退、状态 UI）尚未实现，验证前需先完成对应任务。
+> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。另：截至 `4a9732a`，**M5-007B-02 纯协议层已完成**（AUTH/ERROR 编解码、v3 严格校验、分帧与双端自动化测试，见 §2“协议单元测试”），但 `Server.swift` / `Session.swift` / `Connection.kt` 尚未接入 AUTH 状态机，AUTH 尚未启用；连接层 AUTH/严格校验、解码失败反馈、H.264 运行时回退、状态 UI 仍待后续任务实现，真机验证前需先完成对应任务。
 
 1. **设备连接**：`adb devices` 显示 `device`；GUI 左侧出现机型、Android 版本、分辨率与 DPI。
 2. **首次授权**：点“请求权限”，确认系统设置中 `JAndMac Host` 同时拥有屏幕录制与辅助功能；必要时重开 GUI/重新开始投屏。

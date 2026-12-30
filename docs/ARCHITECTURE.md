@@ -1,14 +1,14 @@
 # JAndMac 架构说明（V1 基线）
 
 **状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
-**代码基线：** Git `main` 提交 `35ae202`（审查时工作区干净；本文件不修改源码）  
+**代码基线：** Git `main` 提交 `4a9732a`（M5-007B-02 纯协议层实现完成；连接层尚未接入 AUTH 状态机；本文件不修改源码）  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
 **协议细节：** [`docs/PROTOCOL.md`](PROTOCOL.md)
 
 > **阅读说明**
 >
-> - **【现状】**：`35ae202` 源码中已经存在的实现。
-> - **【V1 目标】**：M0-003 已决策、尚未实现的要求（AUTH、严格校验、ERROR、状态机/恢复、编解码回退、Android 状态 UI 等）。
+> - **【现状】**：当前代码基线（`4a9732a`）源码中已经存在的实现。**M5-007B-02 已完成纯协议层**（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；**`Server.swift` / `Session.swift` / `Connection.kt` 尚未接入 AUTH 状态机，AUTH 尚未启用。**
+> - **【V1 目标】**：M0-003 已决策、连接层与运行时尚未实现的要求（AUTH 状态机与 Token 生命周期、严格校验接入连接层、ERROR 运行时处理、状态机/恢复、编解码回退、Android 状态 UI 等）。
 > - 本文件不替代逐项源码审计（见 [`IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md)），只说明架构、边界、数据流与目标约束。
 
 ---
@@ -103,7 +103,7 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 
 ## 3. 端到端数据流与控制流【现状】
 
-1. **启动编排（GUI）**：`AppState.start()` → 检查资源/权限 → 启动 `jandmac run` → `adb install -r -d` → `adb reverse tcp:27183 tcp:27183` → `am start` → 进入 `running`。**【V1 目标修正】** 接入 AUTH 后，`am start` 后不得立即置 `.running`：Host stdout `AUTH_OK` 仅表示认证成功（`GuiAuthState.authenticated`），须等 Host `HELLO` 成功且 `startStream()` 完成后输出 `SESSION_ONLINE`，GUI 才设置 `phase = .running` 并应用显示器排列（见 §6.3、`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §3.2；当前 `35ae202` 行为保持不变）。
+1. **启动编排（GUI）**：`AppState.start()` → 检查资源/权限 → 启动 `jandmac run` → `adb install -r -d` → `adb reverse tcp:27183 tcp:27183` → `am start` → 进入 `running`。**【V1 目标修正】** 接入 AUTH 后，`am start` 后不得立即置 `.running`：Host stdout `AUTH_OK` 仅表示认证成功（`GuiAuthState.authenticated`），须等 Host `HELLO` 成功且 `startStream()` 完成后输出 `SESSION_ONLINE`，GUI 才设置 `phase = .running` 并应用显示器排列（见 §6.3、`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §3.2；当前 `4a9732a` 连接层行为保持不变，尚未接入 AUTH）。
 2. **连接与握手**：Android 连接 `127.0.0.1:27183`，发送 `HELLO`（version=3、像素尺寸、DPI、maxFps、硬件解码 codecMask、capabilities）。Host `Session.hello()` 校验版本 → `ensureOnline`/创建或复用虚拟显示器 → `startStream()` 创建 `Encoder` 与 `FrameGate` → 启动 `Capturer`。
 3. **视频热路径**：
    - ScreenCaptureKit 输出 NV12 帧 → `FrameGate` 只允许一帧处于“编码 + 写 socket”，期间新帧只覆盖 pending。

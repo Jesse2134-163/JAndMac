@@ -1,7 +1,7 @@
 # JAndMac 协议规范（V1 线协议基线）
 
 **状态：** V1 目标规范（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
-**对应代码基线：** Git `main` 提交 `35ae202`（审查时工作区干净）  
+**对应代码基线：** Git `main` 提交 `4a9732a`（M5-007B-02 纯协议层实现完成；`Server.swift` / `Session.swift` / `Connection.kt` 连接层尚未接入 AUTH 状态机）  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
 **测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
 **M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）
@@ -10,9 +10,9 @@
 >
 > 本文件区分两种内容：
 >
-> - **【已实现】**：当前 `35ae202` 源码已经具备的行为，可在 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Connection.kt` 中找到。
-> - **【V1 目标】**：M0-003 已决策、但截至本文件编写时**尚未实现**的 V1 要求（AUTH、ERROR、严格校验、CONFIG 布局协商、解码失败反馈与运行时回退等）。
-> - **纯协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已实现并有自动化测试；**`Server.swift` / `Session.swift` / `Connection.kt` 连接层尚未接入 AUTH/ERROR/严格校验**，不得视为认证已启用。
+> - **【已实现】**：当前代码基线（`4a9732a`）中 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Connection.kt` 已经具备的行为。
+> - **【V1 目标】**：M0-003 已决策、但截至本文件编写时**尚未实现**的 V1 要求（AUTH 连接层状态机、CONFIG 布局协商、解码失败反馈与运行时回退等）。
+> - **纯协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已完成并有自动化测试；**`Server.swift` / `Session.swift` / `Connection.kt` 尚未接入 AUTH 状态机或严格校验**，AUTH 尚未在连接中启用，不得视为认证已上线。
 >
 > 阅读或实现时不得把【V1 目标】当作现有能力，也不得未经任务授权直接修改源码。协议实现任务完成后，应把对应条目标记为【已实现】。
 
@@ -63,7 +63,7 @@ V1 引入 `AUTH` 作为 v3 会话的强制首步（§6.1、§5.2）：
 
 - **v3 连接路径：** Android v3 连接后先完成 `AUTH`；认证成功后发送 `HELLO`（`version = 3`）。Host 仅在认证通过后接受 v3 `HELLO`，并以 v3 布局发送 `CONFIG`。Android v3 只把已成功完成 `AUTH` 握手的 Host 视为 v3 对端；如果 `AUTH` 被拒绝、连接关闭或收到错误，必须报告认证/版本错误并停止重试，不得进入 `CONFIG` 解析。
 - **旧客户端（v1/v2）：** V1 正式产品不再提供兼容路径；Host 纯协议层严格按 v3 解析 `HELLO` 与 `CONFIG`，`version != 3` 返回 `UNSUPPORTED_VERSION`，无未认证调试/降级通道。
-- **旧 Host：** 历史旧 Host 不认识 `AUTH` 类型，收到 `AUTH` 会报未知类型并断开（或直接关闭连接）。Android v3 必须把这种情况视为“Host 不支持 v3/V1”，显示明确错误，**不得**尝试用 v1/v2 布局继续解析。当前 `35ae202` 的 Android 仍按本地 `VERSION=3` 解析 `CONFIG`，这是待修复缺陷，不是目标行为。
+- **旧 Host：** 历史旧 Host 不认识 `AUTH` 类型，收到 `AUTH` 会报未知类型并断开（或直接关闭连接）。Android v3 必须把这种情况视为“Host 不支持 v3/V1”，显示明确错误，**不得**尝试用 v1/v2 布局继续解析。当前 `Connection.kt`（截至 `4a9732a`）仍按本地 `VERSION=3` 解析 `CONFIG`，这是待修复缺陷，不是目标行为（纯协议层已提供严格 v3 解析函数，连接层尚未接入）。
 
 ### 3.2 版本号位置
 
@@ -338,7 +338,7 @@ Android                      TCP 连接                      Host
 | 流已启动（收到 `CONFIG`） | `PING`、`RESIZE`、`TOUCH`、`KEYFRAME_REQUEST`、`ERROR` | 任意新 `HELLO` 视为协议错误 |
 | 关闭中 / 已关闭 | 不再处理；丢弃/关闭 | 清理连接资源与回调；Token 是否失效按 §5.2（认证失败后关闭当前连接在累计 < 3 次时不作废 Token；认证成功后断开/停止/结束才立即失效） |
 
-- 当前实现（`35ae202`）：无认证状态；`Session.received` 在 `HELLO` 前即可接受 `TOUCH`/`RESIZE`；除全局 16 MiB 外无逐消息校验。以上矩阵为 V1 实现目标。
+- 当前连接层实现（`Server.swift` / `Session.swift` / `Connection.kt`，截至 `4a9732a`）：无认证状态；`Session.received` 在 `HELLO` 前即可接受 `TOUCH`/`RESIZE`；除全局 16 MiB 外无逐消息校验。纯协议层（`Protocol.swift` / `Protocol.kt`）的严格校验与 AUTH/ERROR 编解码已完成（M5-007B-02），但尚未接入连接层；以上矩阵为 V1 连接层实现目标。
 
 ### 6.3 超时与保活（现状与目标）
 

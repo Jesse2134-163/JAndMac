@@ -376,8 +376,10 @@ class MessageFramer {
         val type = data[0].toInt() and 0xFF
         val length = ((data[1].toInt() and 0xFF) shl 24) or ((data[2].toInt() and 0xFF) shl 16) or
             ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
-        if (length > Protocol.MAX_MESSAGE) {
-            throw ProtocolException(Protocol.ErrorCode.MESSAGE_TOO_LARGE, "message too large ($length bytes)")
+        // u32 with the high bit set becomes negative as a signed Int: reject before any bounds arithmetic.
+        if (length < 0 || length > Protocol.MAX_MESSAGE) {
+            throw ProtocolException(Protocol.ErrorCode.MESSAGE_TOO_LARGE,
+                "message too large (${Integer.toUnsignedString(length)} bytes)")
         }
         if (data.size < 5 + length) return null
         val payload = data.copyOfRange(5, 5 + length)

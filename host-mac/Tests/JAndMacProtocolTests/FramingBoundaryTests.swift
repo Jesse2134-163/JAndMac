@@ -69,14 +69,17 @@ final class FramingBoundaryTests: XCTestCase {
         try f.finish()
     }
 
-    func test16MiBBoundaryAndOverflow() {
-        // Legal boundary: Length = 0x01000000 (16 MiB) must not be rejected nor allocated.
+    func test16MiBBoundaryAcceptsIncompletePayload() throws {
+        // Legal boundary: Length = 0x01000000 (16 MiB) must not throw, be rejected, nor allocated.
         var f = MessageFramer()
         f.append([0x06, 0x01, 0x00, 0x00, 0x00])
-        XCTAssertNil(try? f.nextMessage())
+        let incomplete = try f.nextMessage()
+        XCTAssertNil(incomplete)
         XCTAssertEqual(f.bufferedBytes, 5)
+    }
 
-        // Overflow: Length = 0x01000001 is rejected before payload allocation.
+    func test16MiBPlusOneRejectedAsTooLarge() {
+        // Overflow: Length = 0x01000001 (16 MiB + 1) is rejected before payload allocation.
         var g = MessageFramer()
         g.append([0x01, 0x01, 0x00, 0x00, 0x01])
         XCTAssertThrowsError(try g.nextMessage()) { err in
@@ -84,7 +87,7 @@ final class FramingBoundaryTests: XCTestCase {
         }
     }
 
-    func testEOFAndTruncatedMessage() {
+    func testEOFAndTruncatedMessage() throws {
         var f = MessageFramer()
         f.append([0x01, 0x00, 0x00])
         XCTAssertThrowsError(try f.finish()) { err in
@@ -92,7 +95,8 @@ final class FramingBoundaryTests: XCTestCase {
         }
         var g = MessageFramer()
         g.append(v("03 00 00 00 07 00 00 01 80 00 40"))
-        XCTAssertNil(try? g.nextMessage())
+        let partial = try g.nextMessage()
+        XCTAssertNil(partial)
         XCTAssertThrowsError(try g.finish())
     }
 

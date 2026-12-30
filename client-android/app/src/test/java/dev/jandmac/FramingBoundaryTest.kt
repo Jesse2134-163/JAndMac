@@ -89,6 +89,23 @@ class FramingBoundaryTest {
     }
 
     @Test
+    fun u32HighBitAndOverflowLengths() {
+        // 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x01000001 are all illegal u32 lengths.
+        for (header in listOf("01 7F FF FF FF", "01 80 00 00 00", "01 FF FF FF FF", "01 01 00 00 01")) {
+            val f = MessageFramer()
+            f.append(v(header))
+            val err = assertThrows(ProtocolException::class.java) { f.nextMessage() }
+            assertEquals(Protocol.ErrorCode.MESSAGE_TOO_LARGE, err.code)
+        }
+
+        // 0x01000000 is the legal 16 MiB boundary: header only (incomplete payload) returns null, never throws.
+        val boundary = MessageFramer()
+        boundary.append(v("01 01 00 00 00"))
+        assertNull(boundary.nextMessage())
+        assertEquals(5, boundary.bufferedBytes)
+    }
+
+    @Test
     fun eofAndTruncatedMessage() {
         val f = MessageFramer()
         f.append(v("01 00 00"))
