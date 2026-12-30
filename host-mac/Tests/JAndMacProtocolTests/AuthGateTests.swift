@@ -496,6 +496,32 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(events.count("AUTH_OK"), 2)
     }
 
+    func testReportAuthOkDeferredToServerCommitPoint() {
+        let (gate, events) = makeGate()
+        gate.loadToken(hexLine: hexLine(tokenA), now: 0)
+        gate.markDelivered(now: 1)
+        let accepted = gate.acceptConnection(now: 2)
+        XCTAssertEqual(gate.receive(connectionID: accepted.connectionID, bytes: authMessage(tokenA), now: 2.1, reportAuthOK: false),
+                       .authenticated(connectionID: accepted.connectionID, leftover: Data()))
+        XCTAssertFalse(events.contains("AUTH_OK"), "Server emits AUTH_OK only at the binding commit point")
+        XCTAssertTrue(gate.commitBinding(connectionID: accepted.connectionID))
+        XCTAssertEqual(events.count("AUTH_OK"), 1)
+        XCTAssertEqual(gate.currentState, .authenticated)
+
+        // INVALIDATE before the Server commit: commitBinding must fail and never emit AUTH_OK.
+        let (gate2, events2) = makeGate()
+        gate2.loadToken(hexLine: hexLine(tokenA), now: 0)
+        gate2.markDelivered(now: 1)
+        let accepted2 = gate2.acceptConnection(now: 2)
+        XCTAssertEqual(gate2.receive(connectionID: accepted2.connectionID, bytes: authMessage(tokenA), now: 2.1, reportAuthOK: false),
+                       .authenticated(connectionID: accepted2.connectionID, leftover: Data()))
+        gate2.invalidate(now: 2.2)
+        XCTAssertFalse(gate2.commitBinding(connectionID: accepted2.connectionID))
+        XCTAssertFalse(events2.contains("AUTH_OK"))
+        XCTAssertEqual(gate2.currentState, .invalidated)
+        XCTAssertNil(gate2.boundConnection)
+    }
+
     func testConstantTimeEquals() {
         XCTAssertTrue(constantTimeEquals(tokenA, tokenA))
         XCTAssertFalse(constantTimeEquals(tokenA, wrongToken))

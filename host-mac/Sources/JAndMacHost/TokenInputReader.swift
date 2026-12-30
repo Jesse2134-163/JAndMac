@@ -39,24 +39,34 @@ final class TokenInputReader {
                         // Report a token-free invalid marker; never echo the oversized content.
                         onLine("")
                     }
-                    line.removeAll(keepingCapacity: true)
+                    scrubLine(&line)
                     overflow = false
                 } else if !overflow {
                     if line.count >= Self.maxLineBytes {
                         // Never echo an oversized line (it could contain sensitive material).
                         overflow = true
-                        line.removeAll(keepingCapacity: true)
+                        scrubLine(&line)
                     } else if byte != 0x0D {
                         line.append(byte)
                     }
                 }
             }
+            // Scrub the chunk buffer too; the bytes above were already consumed by onLine.
+            for i in 0..<n { buf[i] = 0 }
         }
         if !overflow, !line.isEmpty, let text = String(bytes: line, encoding: .utf8) {
             onLine(text)
         }
         // Scrub the line buffer before reporting EOF.
-        for i in line.indices { line[i] = 0 }
+        scrubLine(&line)
         onEOF()
+    }
+
+    /// Overwrites every byte currently held by `line`, then releases its storage.
+    /// This only covers this array's live buffer: Swift String copies handed to `onLine`
+    /// (and any value-semantics/COW snapshots held by the caller) are outside this scope.
+    private func scrubLine(_ line: inout [UInt8]) {
+        for i in line.indices { line[i] = 0 }
+        line.removeAll(keepingCapacity: false)
     }
 }

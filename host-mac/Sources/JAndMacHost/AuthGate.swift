@@ -155,6 +155,19 @@ final class AuthGate {
         invalidateLocked(reason: .explicit)
     }
 
+    /// Atomic commit point used by the Server: verifies that `connectionID` is still the
+    /// authenticated bound connection and emits AUTH_OK. The caller MUST hold Server's
+    /// connection-transition lock (the same lock held around every invalidation/replacement and
+    /// its pending-close drain) so this check and the subsequent clientFD install cannot be
+    /// interleaved by INVALIDATE or Token replacement.
+    func commitBinding(connectionID: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .authenticated, boundConnectionID == connectionID else { return false }
+        emitLine("AUTH_OK")
+        return true
+    }
+
     // MARK: Connection lifecycle
 
     func acceptConnection(now: Double) -> AuthAcceptDecision {
@@ -184,7 +197,10 @@ final class AuthGate {
 
     /// Appends stream bytes for the connection owning the auth slot and advances parsing.
     /// The 5 s deadline is absolute from accept and is never extended by partial reads.
-    func receive(connectionID: UInt64, bytes: Data, now: Double) -> AuthReceiveDecision {
+    /// Server passes `reportAuthOK: false` and reports AUTH_OK only after the connection is
+    /// atomically committed to clientFD, so an INVALIDATE that wins before binding never
+    /// produces a misleading AUTH_OK line.
+    func receive(connectionID: UInt64, bytes: Data, now: Double, reportAuthOK: Bool = true) -> AuthReceiveDecision {
         lock.lock()
         defer { lock.unlock() }
         guard state == .authenticating, authSlotID == connectionID else {
@@ -241,7 +257,7 @@ final class AuthGate {
             // Token is consumed immediately and must not remain in memory.
             for i in tokenBytes.indices { tokenBytes[i] = 0 }
             tokenBytes.removeAll(keepingCapacity: false)
-            emitLine("AUTH_OK")
+            if reportAuthOK { emitLine("AUTH_OK") }
             return .authenticated(connectionID: connectionID, leftover: leftover)
         }
 

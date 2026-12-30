@@ -34,6 +34,18 @@ final class Server {
     private let writeQueue = DispatchQueue(label: "jandmac.socket.write")
     private(set) var boundPort: UInt16 = 0
 
+    /// Serializes Token invalidation/replacement and its pending-close drain with the atomic
+    /// AUTH-commit/clientFD-binding transition (and connection teardown). Lock order:
+    /// transitionLock -> AuthGate.lock / lock. Never acquire transitionLock while holding either.
+    private let transitionLock = NSLock()
+
+    /// Test-only hooks used to make the auth/invalidate race deterministic.
+    /// - afterAuthDecisionBeforeBind: after AuthGate accepted AUTH, before binding starts.
+    /// - afterBindingCheckBeforeInstall: while transitionLock is held, after validation passed
+    ///   and before clientFD is installed.
+    var testHookAfterAuthDecisionBeforeBind: (() -> Void)?
+    var testHookAfterBindingCheckBeforeInstall: (() -> Void)?
+
     // Stats, logged every 5 s (guarded by lock)
     private var sentFrames = 0, sentBytes = 0, drops = 0, cursorMessages = 0
     private var statsTimer: DispatchSourceTimer?
@@ -87,18 +99,19 @@ final class Server {
         let lfd = listenFD
         listenFD = -1
         if lfd >= 0 { shutdown(lfd, SHUT_RDWR); close(lfd) }
+        transitionLock.lock()
         gate.invalidate(now: clock())
-        drainPendingConnections()
+        drainPendingConnectionsLocked()
         lock.lock()
         let afd = authFD, cfd = clientFD, cid = clientConnectionID
         authFD = -1; authConnectionID = 0
         clientFD = -1; clientConnectionID = 0
-        lock.unlock()
+        // shutdown under `lock` so an owner thread cannot close and reuse the fd before this runs.
         if afd >= 0 { shutdown(afd, SHUT_RDWR) }
-        if cfd >= 0 {
-            shutdown(cfd, SHUT_RDWR)
-            delegate?.clientDisconnected(connectionID: cid)
-        }
+        if cfd >= 0 { shutdown(cfd, SHUT_RDWR) }
+        lock.unlock()
+        if cfd >= 0 { delegate?.clientDisconnected(connectionID: cid) }
+        transitionLock.unlock()
     }
 
     var hasClient: Bool { lock.lock(); defer { lock.unlock() }; return clientFD >= 0 }
@@ -111,25 +124,33 @@ final class Server {
 
     @discardableResult
     func loadToken(line: String) -> Bool {
+        transitionLock.lock()
         let result = gate.loadToken(hexLine: line, now: clock())
-        drainPendingConnections()
+        drainPendingConnectionsLocked()
+        transitionLock.unlock()
         if case .loaded = result { return true }
         return false
     }
 
     func markTokenDelivered() {
+        transitionLock.lock()
         gate.markDelivered(now: clock())
-        drainPendingConnections()
+        drainPendingConnectionsLocked()
+        transitionLock.unlock()
     }
 
     func invalidateToken() {
+        transitionLock.lock()
         gate.invalidate(now: clock())
-        drainPendingConnections()
+        drainPendingConnectionsLocked()
+        transitionLock.unlock()
     }
 
     func handleStdinEOF() {
+        transitionLock.lock()
         gate.invalidate(now: clock())
-        drainPendingConnections()
+        drainPendingConnectionsLocked()
+        transitionLock.unlock()
     }
 
     /// Queues a control message (CONFIG, PONG, BYE, CURSOR). Never dropped.
@@ -194,8 +215,10 @@ final class Server {
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
 
+            transitionLock.lock()
             let decision = gate.acceptConnection(now: clock())
             if listenFD < 0 {
+                transitionLock.unlock()
                 shutdown(fd, SHUT_RDWR)
                 close(fd)
                 return
@@ -205,18 +228,23 @@ final class Server {
                 authFD = fd
                 authConnectionID = decision.connectionID
                 lock.unlock()
+                drainPendingConnectionsLocked()
+                transitionLock.unlock()
                 Log.info("connection \(decision.connectionID) accepted; awaiting auth")
                 Thread.detachNewThread { [weak self] in
                     self?.authLoop(fd: fd, connectionID: decision.connectionID, deadline: deadline)
                 }
             } else if let code = decision.rejectError {
+                drainPendingConnectionsLocked()
+                transitionLock.unlock()
                 startRejectOnly(fd: fd, code: code)
             } else {
                 // Token not delivered yet (or no Token): close without touching Session.
+                drainPendingConnectionsLocked()
+                transitionLock.unlock()
                 shutdown(fd, SHUT_RDWR)
                 close(fd)
             }
-            drainPendingConnections()
         }
     }
 
@@ -287,7 +315,7 @@ final class Server {
             if pr == 0 { continue }
             let n = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress!, $0.count, 0) }
             if n > 0 {
-                let decision = gate.receive(connectionID: connectionID, bytes: Data(buf[0..<n]), now: clock())
+                let decision = gate.receive(connectionID: connectionID, bytes: Data(buf[0..<n]), now: clock(), reportAuthOK: false)
                 switch decision {
                 case .needMore:
                     continue
@@ -322,7 +350,12 @@ final class Server {
             closeAuthConnection(fd: fd, connectionID: connectionID)
             drainPendingConnections()
         case .authenticated(let cid, let leftover):
-            handleAuthenticated(fd: fd, connectionID: cid, leftover: leftover)
+            testHookAfterAuthDecisionBeforeBind?()
+            if handleAuthenticated(fd: fd, connectionID: cid) {
+                Thread.detachNewThread { [weak self] in
+                    self?.readLoop(fd, connectionID: cid, initial: leftover)
+                }
+            }
         }
     }
 
@@ -332,12 +365,29 @@ final class Server {
             authFD = -1
             authConnectionID = 0
         }
-        lock.unlock()
+        // Shutdown under `lock` so closeConnectionByID cannot touch the fd after the owner closes.
         shutdown(fd, SHUT_RDWR)
+        lock.unlock()
         close(fd)
     }
 
-    private func handleAuthenticated(fd: Int32, connectionID: UInt64, leftover: Data) {
+    /// Atomic commit: validate the AuthGate binding, install clientFD and notify the Session
+    /// while holding `transitionLock`. INVALIDATE/replacement and its close drain take the same
+    /// lock, so exactly one of the two orderings happens:
+    /// - invalidation first: `commitBinding` fails, the fd is closed without Session callbacks;
+    /// - binding first: clientFD is installed before INVALIDATE can run, and its drain tears the
+    ///   connection down through the normal clientDisconnected path.
+    /// Returns true when the connection was committed (caller then starts readLoop).
+    private func handleAuthenticated(fd: Int32, connectionID: UInt64) -> Bool {
+        transitionLock.lock()
+        guard gate.commitBinding(connectionID: connectionID) else {
+            // Token was invalidated/replaced after AUTH parsing but before Server binding.
+            haltUncommittedAuthConnection(fd: fd, connectionID: connectionID)
+            transitionLock.unlock()
+            drainPendingConnections()
+            return false
+        }
+        testHookAfterBindingCheckBeforeInstall?()
         lock.lock()
         if authConnectionID == connectionID {
             authFD = -1
@@ -362,32 +412,55 @@ final class Server {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         Log.info("phone authenticated (connection \(connectionID))")
         delegate?.clientAuthenticated(connectionID: connectionID)
-        Thread.detachNewThread { [weak self] in
-            self?.readLoop(fd, connectionID: connectionID, initial: leftover)
+        drainPendingConnectionsLocked()
+        transitionLock.unlock()
+        return true
+    }
+
+    /// Aborts an auth connection that lost the race to INVALIDATE/replacement before binding.
+    /// Never installs clientFD and never calls the delegate; this thread still owns the fd.
+    private func haltUncommittedAuthConnection(fd: Int32, connectionID: UInt64) {
+        lock.lock()
+        if authConnectionID == connectionID {
+            authFD = -1
+            authConnectionID = 0
         }
-        drainPendingConnections()
+        lock.unlock()
+        shutdown(fd, SHUT_RDWR)
+        close(fd)
     }
 
     /// Shuts down (not closes) connections that AuthGate asked to terminate. The owning thread
     /// still owns the fd and performs `close()`.
     private func drainPendingConnections() {
+        transitionLock.lock()
+        drainPendingConnectionsLocked()
+        transitionLock.unlock()
+    }
+
+    /// Caller must hold `transitionLock`.
+    private func drainPendingConnectionsLocked() {
         for id in gate.takeConnectionsToClose() { closeConnectionByID(id) }
     }
 
+    /// Caller must hold `transitionLock`. Never closes fds: shutdown only, so the owning thread
+    /// performs the single `close()`. Shutdown happens under `lock` to prevent fd-reuse races.
     private func closeConnectionByID(_ id: UInt64) {
         lock.lock()
         let afd = authConnectionID == id ? authFD : -1
         let cfd = clientConnectionID == id ? clientFD : -1
+        if afd >= 0 {
+            authFD = -1
+            authConnectionID = 0
+            shutdown(afd, SHUT_RDWR)
+        }
         if cfd >= 0 {
             clientFD = -1
             clientConnectionID = 0
+            shutdown(cfd, SHUT_RDWR)
         }
         lock.unlock()
-        if afd >= 0 { shutdown(afd, SHUT_RDWR) }
-        if cfd >= 0 {
-            shutdown(cfd, SHUT_RDWR)
-            delegate?.clientDisconnected(connectionID: id)
-        }
+        if cfd >= 0 { delegate?.clientDisconnected(connectionID: id) }
     }
 
     // MARK: Authenticated reader
@@ -425,6 +498,7 @@ final class Server {
             }
         }
 
+        transitionLock.lock()
         let effect = gate.connectionClosed(connectionID: connectionID, now: clock())
         lock.lock()
         let wasBound = clientFD == fd && clientConnectionID == connectionID
@@ -433,6 +507,7 @@ final class Server {
             clientConnectionID = 0
         }
         lock.unlock()
+        transitionLock.unlock()
         writeQueue.sync {} // let in-flight writes finish before the fd number can be reused
         shutdown(fd, SHUT_RDWR)
         close(fd)
@@ -471,7 +546,10 @@ final class Server {
         t.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(10))
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            for id in self.gate.tick(now: self.clock()) { self.closeConnectionByID(id) }
+            self.transitionLock.lock()
+            let ids = self.gate.tick(now: self.clock())
+            for id in ids { self.closeConnectionByID(id) }
+            self.transitionLock.unlock()
         }
         t.resume()
         authTimer = t

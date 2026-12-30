@@ -20,8 +20,13 @@ final class SpySessionDelegate: ServerDelegate {
         lock.lock()
         authenticatedIDs.append(connectionID)
         sessionStarts += 1
+        let callback = onAuth
         lock.unlock()
+        callback?(connectionID)
     }
+
+    /// Optional test hook observed at the exact callback boundary.
+    var onAuth: ((UInt64) -> Void)?
 
     func received(_ message: Incoming, connectionID: UInt64) {
         lock.lock()
@@ -45,6 +50,7 @@ final class SpySessionDelegate: ServerDelegate {
     var authCount: Int { lock.lock(); defer { lock.unlock() }; return authenticatedIDs.count }
     var authIDs: [UInt64] { lock.lock(); defer { lock.unlock() }; return authenticatedIDs }
     var disconnectCount: Int { lock.lock(); defer { lock.unlock() }; return disconnectedIDs.count }
+    var disconnectIDs: [UInt64] { lock.lock(); defer { lock.unlock() }; return disconnectedIDs }
     var helloCount: Int { lock.lock(); defer { lock.unlock() }; return hellos }
     var pingCount: Int { lock.lock(); defer { lock.unlock() }; return pings }
     var touchCount: Int { lock.lock(); defer { lock.unlock() }; return touches }
@@ -450,5 +456,242 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertTrue(server.hasClient)
         XCTAssertTrue(status.lines.joined().contains("AUTH_OK"))
         XCTAssertFalse(status.lines.joined().contains(hexLine(tokenB)))
+    }
+
+    // MARK: M5-007B-03 review: atomic auth commit vs Token invalidation
+
+    /// Reproduces the race: AUTH was accepted by AuthGate but the Server had not yet installed
+    /// clientFD when INVALIDATE completed. The old connection must not be installed or reach
+    /// the Session.
+    func testInvalidateAfterAuthDecisionBeforeBindingDoesNotInstallOldConnection() throws {
+        let (server, spy, _) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+
+        let atHook = DispatchSemaphore(value: 0)
+        let releaseHook = DispatchSemaphore(value: 0)
+        server.testHookAfterAuthDecisionBeforeBind = {
+            atHook.signal()
+            releaseHook.wait()
+        }
+
+        let authStateObserved = StatusLineCollector()
+        spy.onAuth = { _ in
+            authStateObserved.append(server.tokenState.rawValue)
+            authStateObserved.append(server.hasClient ? "hasClient=true" : "hasClient=false")
+        }
+
+        let fd = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA) + helloMessage()))
+        XCTAssertEqual(atHook.wait(timeout: .now() + 2), .success)
+
+        // INVALIDATE completes while AUTH has been accepted but clientFD is not bound yet.
+        server.invalidateToken()
+        XCTAssertEqual(server.tokenState, .invalidated)
+        XCTAssertFalse(server.hasClient)
+
+        releaseHook.signal()
+        XCTAssertTrue(waitForEOF(fd), "old socket must be closed")
+        XCTAssertEqual(spy.authCount, 0, "clientAuthenticated must not be called after INVALIDATE won")
+        XCTAssertEqual(spy.helloCount, 0, "Session must not receive HELLO from the invalidated connection")
+        XCTAssertFalse(server.hasClient, "invalidated connection must never become clientFD")
+        XCTAssertFalse(authStateObserved.lines.contains("invalidated"),
+                       "clientAuthenticated must never run while TokenState is invalidated")
+    }
+
+    /// AUTH accepted, then Token replacement completes before binding: old connection must be
+    /// aborted without Session callbacks, and the new Token/connection must work normally.
+    func testTokenReplacementAfterAuthDecisionBeforeBindingAbortsOldAndAcceptsNewToken() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+
+        let atHook = DispatchSemaphore(value: 0)
+        let releaseHook = DispatchSemaphore(value: 0)
+        server.testHookAfterAuthDecisionBeforeBind = {
+            atHook.signal()
+            releaseHook.wait()
+        }
+
+        let oldFD = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(oldFD, authMessage(tokenA) + helloMessage()))
+        XCTAssertEqual(atHook.wait(timeout: .now() + 2), .success)
+
+        // Replacement completes while the old connection is paused between AUTH and binding.
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenB)))
+        XCTAssertEqual(server.tokenState, .created)
+        XCTAssertEqual(server.tokenGeneration, 2)
+        XCTAssertFalse(server.hasClient)
+        server.markTokenDelivered()
+        XCTAssertEqual(server.tokenState, .delivered)
+
+        releaseHook.signal()
+        XCTAssertTrue(waitForEOF(oldFD), "old Token connection must be closed")
+        XCTAssertEqual(spy.authCount, 0, "old Token connection must not enter Session")
+        XCTAssertEqual(spy.helloCount, 0)
+        XCTAssertFalse(server.hasClient)
+        XCTAssertFalse(status.contains("AUTH_OK"), "no AUTH_OK for an aborted pre-binding connection")
+        Darwin.close(oldFD)
+        clientFDs.removeAll { $0 == oldFD }
+
+        server.testHookAfterAuthDecisionBeforeBind = nil
+        let newFD = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(newFD, authMessage(tokenB) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 })
+        XCTAssertEqual(spy.authIDs, [2], "new Token connection gets its own connectionID")
+        XCTAssertEqual(server.tokenState, .authenticated)
+        XCTAssertTrue(server.hasClient)
+        XCTAssertEqual(status.count("AUTH_OK"), 1)
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+        let joined = status.lines.joined()
+        XCTAssertFalse(joined.contains(hexLine(tokenA)))
+        XCTAssertFalse(joined.contains(hexLine(tokenB)))
+    }
+
+    /// INVALIDATE starts while the commit already holds the transition lock (after validation,
+    /// before clientFD install): binding wins, then INVALIDATE must tear down exactly once.
+    func testInvalidateDuringBindingCommitIsOrderedAfterInstallAndDisconnectsOnce() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+
+        let atInstall = DispatchSemaphore(value: 0)
+        let releaseInstall = DispatchSemaphore(value: 0)
+        server.testHookAfterBindingCheckBeforeInstall = {
+            atInstall.signal()
+            releaseInstall.wait()
+        }
+        let observed = StatusLineCollector()
+        spy.onAuth = { _ in
+            observed.append(server.tokenState.rawValue)
+            observed.append(server.hasClient ? "hasClient=true" : "hasClient=false")
+        }
+
+        let fd = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA) + helloMessage()))
+        XCTAssertEqual(atInstall.wait(timeout: .now() + 2), .success)
+
+        let invalidateStarted = DispatchSemaphore(value: 0)
+        let invalidateDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            invalidateStarted.signal()
+            server.invalidateToken()
+            invalidateDone.signal()
+        }
+        XCTAssertEqual(invalidateStarted.wait(timeout: .now() + 2), .success)
+        releaseInstall.signal()
+        XCTAssertEqual(invalidateDone.wait(timeout: .now() + 2), .success)
+
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { !server.hasClient })
+        XCTAssertEqual(spy.authCount, 1, "binding completed before INVALIDATE could run")
+        XCTAssertEqual(spy.disconnectCount, 1)
+        XCTAssertEqual(spy.disconnectIDs, spy.authIDs)
+        XCTAssertEqual(observed.lines, ["authenticated", "hasClient=true"])
+        XCTAssertEqual(server.tokenState, .invalidated)
+        XCTAssertFalse(server.hasClient)
+        XCTAssertTrue(status.contains("AUTH_OK"))
+    }
+
+    /// INVALIDATE after clientFD is already bound and HELLO reached Session: close the socket,
+    /// clear clientFD synchronously and call clientDisconnected exactly once.
+    func testInvalidateAfterClientFDBoundClosesConnectionAndDisconnectsOnce() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        let fd = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 && server.hasClient })
+        let cid = spy.authIDs[0]
+
+        server.invalidateToken()
+        XCTAssertEqual(server.tokenState, .invalidated)
+        XCTAssertFalse(server.hasClient, "clientFD must be detached synchronously by INVALIDATE")
+        XCTAssertTrue(waitForEOF(fd), "bound socket must be closed")
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.disconnectIDs, [cid])
+        XCTAssertEqual(spy.authCount, 1)
+        XCTAssertEqual(spy.disconnectCount, 1, "clientDisconnected must fire exactly once")
+        Darwin.close(fd)
+        clientFDs.removeAll { $0 == fd }
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+    }
+
+    /// Repeatedly races AUTH success against INVALIDATE with a barrier. Both legal outcomes are
+    /// accepted; no double fd close, no duplicate disconnect, no generation pollution.
+    func testConcurrentAuthAndInvalidateStress() throws {
+        let (server, spy, _) = try startServer()
+        let iterations = 80
+        for i in 0..<iterations {
+            XCTAssertTrue(server.loadToken(line: hexLine(tokenA)), "iteration \(i)")
+            server.markTokenDelivered()
+
+            let atGap = DispatchSemaphore(value: 0)
+            let proceed = DispatchSemaphore(value: 0)
+            server.testHookAfterAuthDecisionBeforeBind = {
+                atGap.signal()
+                proceed.wait()
+            }
+            let beforeAuth = spy.authCount
+            let beforeDisconnect = spy.disconnectCount
+            let beforeHello = spy.helloCount
+
+            let fd = connect(port: server.boundPort)
+            XCTAssertTrue(sendAll(fd, authMessage(tokenA) + helloMessage()), "iteration \(i)")
+            XCTAssertEqual(atGap.wait(timeout: .now() + 2), .success, "iteration \(i)")
+
+            // Release auth and INVALIDATE at the same barrier; either may win transitionLock.
+            let startBarrier = DispatchSemaphore(value: 0)
+            let invalidateDone = DispatchSemaphore(value: 0)
+            let releaseDone = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global().async {
+                startBarrier.wait()
+                server.invalidateToken()
+                invalidateDone.signal()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                startBarrier.wait()
+                proceed.signal()
+                releaseDone.signal()
+                group.leave()
+            }
+            startBarrier.signal()
+            startBarrier.signal()
+
+            XCTAssertEqual(invalidateDone.wait(timeout: .now() + 2), .success, "iteration \(i)")
+            XCTAssertEqual(releaseDone.wait(timeout: .now() + 2), .success, "iteration \(i)")
+            group.wait()
+            XCTAssertTrue(waitForEOF(fd), "old socket must close, iteration \(i)")
+            XCTAssertTrue(waitUntil { !server.hasClient }, "iteration \(i)")
+            XCTAssertEqual(server.tokenState, .invalidated, "iteration \(i)")
+            server.testHookAfterAuthDecisionBeforeBind = nil
+            Darwin.close(fd)
+            clientFDs.removeAll { $0 == fd }
+
+            let authDelta = spy.authCount - beforeAuth
+            let disconnectDelta = spy.disconnectCount - beforeDisconnect
+            let helloDelta = spy.helloCount - beforeHello
+            XCTAssertTrue(authDelta == 0 || authDelta == 1, "iteration \(i): authDelta=\(authDelta)")
+            if authDelta == 0 {
+                XCTAssertEqual(disconnectDelta, 0, "iteration \(i): no disconnect without auth")
+                XCTAssertEqual(helloDelta, 0, "iteration \(i): invalidated-before-bind cannot reach Session")
+            } else {
+                XCTAssertEqual(disconnectDelta, 1, "iteration \(i): bound connection disconnected exactly once")
+                XCTAssertTrue(helloDelta == 0 || helloDelta == 1, "iteration \(i): helloDelta=\(helloDelta)")
+            }
+        }
+
+        XCTAssertEqual(server.tokenState, .invalidated)
+        XCTAssertFalse(server.hasClient)
+        let authIDs = spy.authIDs
+        let disconnectIDs = spy.disconnectIDs
+        XCTAssertEqual(Set(authIDs).count, authIDs.count, "no duplicate clientAuthenticated")
+        XCTAssertEqual(Set(disconnectIDs).count, disconnectIDs.count, "no duplicate clientDisconnected")
+        XCTAssertTrue(disconnectIDs.allSatisfy { authIDs.contains($0) })
+        XCTAssertEqual(authIDs, authIDs.sorted(), "connectionIDs stay monotonic across generations")
     }
 }
