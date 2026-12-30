@@ -1,0 +1,49 @@
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Local signing / secrets
+client-android/local.keystore
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+.env
+.env.*
+!.env.example
+
+# Android / Gradle
+.gradle/
+.kotlin/
+local.properties
+client-android/build/
+client-android/app/build/
+
+# SwiftPM / Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcresult
+
+# Build outputs
+/build/
+host-mac/build/
+gui-mac/build/
+dist/
+
+# Derived icon intermediate
+assets/AppIcon.iconset/
+
+# Logs / temp files
+*.log
+*.tmp
+*.swp
+*.swo
+*~
