@@ -21,6 +21,8 @@ enum DeviceError: LocalizedError {
     case tokenPushFailed(String)
     case sessionAckFailed(String)
     case sessionCleanupFailed(String)
+    case retryExhaustedReadFailed(String)
+    case retryExhaustedRemoveFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -31,6 +33,8 @@ enum DeviceError: LocalizedError {
         case .tokenPushFailed(let text): return "推送会话凭据失败：\(text)"
         case .sessionAckFailed(let text): return "读取手机端确认失败：\(text)"
         case .sessionCleanupFailed(let text): return "清理手机端会话文件失败：\(text)"
+        case .retryExhaustedReadFailed(let text): return "读取手机端认证重试耗尽通知失败：\(text)"
+        case .retryExhaustedRemoveFailed(let text): return "删除手机端认证重试耗尽通知失败：\(text)"
         }
     }
 }
@@ -219,6 +223,37 @@ enum DeviceManager {
         }
     }
 
+    /// Reads the raw retry-exhausted notice file, or nil when the file does not exist.
+    /// Content is returned verbatim (never trimmed or normalized); validation belongs to
+    /// `RetryExhaustedValidator`. Any other adb failure is thrown distinctly so callers never
+    /// mistake a broken adb for an absent notice. The content is never logged here.
+    static func readRetryExhausted(adb: URL, serial: String) throws -> String? {
+        guard !serial.isEmpty else { throw DeviceError.retryExhaustedReadFailed("设备序列号为空") }
+        let result = try runAdb(adb, ["-s", serial, "shell", "cat", sessionRetryExhaustedPath], timeout: 8)
+        if result.status == 0 { return result.stdout }
+        let text = compact(result)
+        let lower = text.lowercased()
+        if lower.contains("no such file") || lower.contains("does not exist") || lower.contains("not found") {
+            return nil
+        }
+        throw DeviceError.retryExhaustedReadFailed(text)
+    }
+
+    /// Deletes only the retry-exhausted notice file. Token and ACK files are never touched,
+    /// `removeSessionFiles()` is not used, and removing an already-absent file succeeds
+    /// idempotently (`rm -f`). Any real adb/removal failure is thrown.
+    static func removeRetryExhaustedFile(adb: URL, serial: String) throws {
+        guard !serial.isEmpty else { throw DeviceError.retryExhaustedRemoveFailed("设备序列号为空") }
+        let result = try runAdb(adb, ["-s", serial, "shell", "rm", "-f", sessionRetryExhaustedPath], timeout: 8)
+        if result.status == 0 { return }
+        let text = compact(result)
+        let lower = text.lowercased()
+        if lower.contains("no such file") || lower.contains("does not exist") || lower.contains("not found") {
+            return
+        }
+        throw DeviceError.retryExhaustedRemoveFailed(text)
+    }
+
     /// Best-effort cleanup after an unexpected host exit / disconnect.
     /// Returns a non-sensitive warning when remote session files could not be removed, nil otherwise.
     @discardableResult
@@ -240,6 +275,18 @@ enum SessionAckValidator {
     static func matches(_ ack: String, sessionID: String) -> Bool {
         guard TokenFileTransfer.isValidSessionID(sessionID) else { return false }
         return ack == sessionID + "\n"
+    }
+}
+
+/// Strict retry-exhausted validation: content must be exactly `sessionID + "\n"` in UTF-8,
+/// 17 bytes total, with no trimming, BOM, CRLF or extra characters.
+enum RetryExhaustedValidator {
+    static func matches(content: String, sessionID: String) -> Bool {
+        guard TokenFileTransfer.isValidSessionID(sessionID) else { return false }
+        let contentBytes = Array(content.utf8)
+        let expected = Array((sessionID + "\n").utf8)
+        guard contentBytes.count == 17, contentBytes.count == expected.count else { return false }
+        return contentBytes == expected
     }
 }
 
