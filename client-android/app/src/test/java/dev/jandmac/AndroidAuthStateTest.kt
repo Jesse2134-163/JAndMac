@@ -101,6 +101,29 @@ class AndroidAuthStateTest {
     }
 
     @Test
+    fun protocolErrorBeforeAuthClearsTokenAndStopsWithoutTouchingRetryCounter() {
+        val s = readyState()
+        s.onAuthInProgress() // count 1, state AUTH_IN_PROGRESS_RETRY
+        assertTrue(s.beginAttempt())
+        assertSame(AuthDecision.ClearTokenAndStop, s.onProtocolError())
+        assertEquals(AuthState.FAILED, s.state)
+        assertEquals("protocol error must not reset or bump the AUTH_IN_PROGRESS counter", 1, s.inProgressCount)
+        assertFalse(s.beginAttempt())
+        // Terminal: no later event can restart retrying.
+        assertSame(AuthDecision.Ignored, s.onAuthInProgress())
+        assertSame(AuthDecision.Ignored, s.onAuthError(Protocol.ErrorCode.AUTH_IN_PROGRESS))
+    }
+
+    @Test
+    fun protocolErrorAfterAuthenticationIsIgnored() {
+        val s = readyState()
+        s.onAuthenticated()
+        assertEquals(AuthState.AUTHENTICATED, s.state)
+        assertSame(AuthDecision.Ignored, s.onProtocolError())
+        assertEquals(AuthState.AUTHENTICATED, s.state)
+    }
+
+    @Test
     fun authenticatedResetsCounterAndRejectsFurtherErrors() {
         val s = readyState()
         s.onAuthInProgress() // count 1

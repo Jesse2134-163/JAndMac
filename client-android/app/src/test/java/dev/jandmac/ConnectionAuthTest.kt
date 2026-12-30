@@ -23,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * JVM loopback tests for the Android AUTH handshake / state machine in [Connection]
@@ -765,6 +766,286 @@ class ConnectionAuthTest {
         await { creds.token.all { it == 0.toByte() } }
         assertEquals(1, host.accepted.get()) // BYE after auth is terminal, no reconnect
         assertHostOk(host)
+    }
+
+    // --- M5-007D-02B-02-R1: strict first Host message validation before auth success ---
+
+    private val annexB = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42)
+
+    private fun configPayload(
+        codec: Int = Protocol.CODEC_H264,
+        width: Int = 1080,
+        height: Int = 1920,
+        fps: Int = 60,
+        ptW: Int = 360,
+        ptH: Int = 640,
+        parameterSets: ByteArray = annexB,
+    ): ByteArray {
+        val header = ByteBuffer.allocate(10)
+            .put(codec.toByte())
+            .putShort(width.toShort())
+            .putShort(height.toShort())
+            .put(fps.toByte())
+            .putShort(ptW.toShort())
+            .putShort(ptH.toShort())
+            .array()
+        return header + parameterSets
+    }
+
+    private fun framePayload(
+        keyframe: Int = 1,
+        pts: Long = 1234L,
+        accessUnit: ByteArray = annexB,
+    ): ByteArray = ByteBuffer.allocate(9 + accessUnit.size)
+        .put(keyframe.toByte())
+        .putLong(pts)
+        .put(accessUnit)
+        .array()
+
+    private class AuthConfirmedScenario(
+        val creds: SessionCredentials,
+        val host: TestHost,
+        val delay: DelayRecorder,
+        val configRef: AtomicReference<StreamConfig?>,
+        val cursorRef: AtomicReference<CursorState?>,
+    )
+
+    private fun runFirstHostMessageConfirmsAuth(message: ByteArray): AuthConfirmedScenario {
+        val (creds, store) = newCredentials()
+        val host = newHost()
+        val delay = DelayRecorder()
+        val configRef = AtomicReference<StreamConfig?>(null)
+        val cursorRef = AtomicReference<CursorState?>(null)
+        val hostSent = CountDownLatch(1)
+        val touchAfterAuth = CountDownLatch(1)
+
+        host.onConnection = { s, _ ->
+            val input = s.getInputStream()
+            val out = s.getOutputStream()
+            s.soTimeout = 5000
+            handshake(input)
+            out.write(message)
+            out.flush()
+            hostSent.countDown()
+            // Auth gate is open after the valid first Host message: TOUCH must pass.
+            // PINGs share the serialized write path and may arrive first.
+            try {
+                while (true) {
+                    val frame = readFrame(input)
+                    if (frame.type == Protocol.PING) continue
+                    if (frame.type == Protocol.TOUCH) touchAfterAuth.countDown()
+                    break
+                }
+            } catch (_: IOException) {
+                // surfaced by the latch timeout if the client never sends TOUCH
+            }
+        }
+
+        val c = newConnection(
+            host, store, delay,
+            onStreamConfig = { configRef.set(it) },
+            onCursor = { state -> if (state.visible) cursorRef.set(state) },
+        )
+        c.start()
+
+        assertTrue("host must send the first Host message", hostSent.await(4, TimeUnit.SECONDS))
+        val epoch = c.currentEpoch()
+        assertTrue("current epoch must be active while awaiting the first Host message", epoch > 0)
+        await(message = "first valid Host message confirms auth") {
+            creds.token.all { it == 0.toByte() } && c.isAuthenticatedEpoch(epoch)
+        }
+        assertFalse("Token store must be consumed after auth", store.isAvailable())
+        assertTrue("connection must stay authenticated after a valid first message", c.isReaderAlive())
+        assertEquals(1, host.accepted.get())
+        assertTrue("no reconnect delay expected after auth success", delay.sleeps.isEmpty())
+
+        // Normal send() must be unblocked now (TOUCH is no longer gated).
+        c.send(Protocol.touch(0, 0, 1, 100, 100))
+        assertTrue("post-auth TOUCH must be delivered", touchAfterAuth.await(4, TimeUnit.SECONDS))
+        assertHostOk(host)
+        c.stop()
+        return AuthConfirmedScenario(creds, host, delay, configRef, cursorRef)
+    }
+
+    private fun verifyFirstHostMessageRejected(message: ByteArray) {
+        val (creds, store) = newCredentials()
+        val host = newHost()
+        val delay = DelayRecorder()
+        val streamConfigs = AtomicInteger(0)
+        val visibleCursors = AtomicInteger(0)
+        val retryExhaustedCallbacks = AtomicInteger(0)
+
+        host.onConnection = { s, _ ->
+            val input = s.getInputStream()
+            val out = s.getOutputStream()
+            s.soTimeout = 5000
+            handshake(input)
+            out.write(message)
+            out.flush()
+            // Hold the socket open so the client parses the invalid message instead of seeing EOF.
+            try { input.read() } catch (_: IOException) {}
+        }
+
+        val c = newConnection(
+            host, store, delay,
+            onRetryExhausted = { _, _ -> retryExhaustedCallbacks.incrementAndGet() },
+            onStreamConfig = { streamConfigs.incrementAndGet() },
+            onCursor = { if (it.visible) visibleCursors.incrementAndGet() },
+        )
+        c.start()
+
+        await(message = "invalid first Host message clears Token and terminates") {
+            creds.token.all { it == 0.toByte() } && !c.isReaderAlive()
+        }
+        Thread.sleep(250)
+        assertEquals("invalid first Host message must not reconnect", 1, host.accepted.get())
+        assertTrue("strict protocol error must not use the 1 s reconnect rhythm", delay.sleeps.isEmpty())
+        assertEquals("protocol error must not publish retry-exhausted", 0, retryExhaustedCallbacks.get())
+        assertFalse("Token store must be cleared", store.isAvailable())
+        assertEquals(0L, c.currentEpoch())
+        assertEquals("invalid first message must never be applied as CONFIG", 0, streamConfigs.get())
+        assertEquals("invalid first message must never be applied as CURSOR", 0, visibleCursors.get())
+        // Auth was never confirmed: normal sends stay dropped and no reconnect happens.
+        c.send(Protocol.touch(0, 0, 1, 10, 10))
+        Thread.sleep(150)
+        assertEquals(1, host.accepted.get())
+        assertHostOk(host)
+        c.stop()
+    }
+
+    // 1: valid CONFIG as first Host message confirms auth.
+    @Test
+    fun validConfigAsFirstHostMessageConfirmsAuthentication() {
+        val s = runFirstHostMessageConfirmsAuth(Protocol.encodeMessage(Protocol.CONFIG, configPayload()))
+        await(message = "CONFIG delivered") { s.configRef.get() != null }
+        val cfg = s.configRef.get()!!
+        assertEquals(Protocol.CODEC_H264, cfg.codec)
+        assertEquals(1080, cfg.width)
+        assertEquals(1920, cfg.height)
+        assertEquals(60, cfg.fps)
+        assertEquals(360, cfg.displayWidthPt)
+        assertEquals(640, cfg.displayHeightPt)
+        assertArrayEquals(annexB, cfg.parameterSets)
+    }
+
+    // 2: valid FRAME as first Host message confirms auth.
+    @Test
+    fun validFrameAsFirstHostMessageConfirmsAuthentication() {
+        runFirstHostMessageConfirmsAuth(Protocol.encodeMessage(Protocol.FRAME, framePayload()))
+    }
+
+    // 3: valid CURSOR as first Host message confirms auth.
+    @Test
+    fun validCursorAsFirstHostMessageConfirmsAuthentication() {
+        val s = runFirstHostMessageConfirmsAuth(
+            Protocol.encodeMessage(Protocol.CURSOR, byteArrayOf(1, 0, 0, 10, 0, 20)),
+        )
+        await(message = "CURSOR delivered") { s.cursorRef.get() != null }
+        val cursor = s.cursorRef.get()!!
+        assertTrue(cursor.visible)
+        assertEquals(0, cursor.shape)
+        assertEquals(10, cursor.x)
+        assertEquals(20, cursor.y)
+    }
+
+    // 4: valid PONG as first Host message confirms auth.
+    @Test
+    fun validPongAsFirstHostMessageConfirmsAuthentication() {
+        val pong = ByteBuffer.allocate(8).putLong(42L).array()
+        runFirstHostMessageConfirmsAuth(Protocol.encodeMessage(Protocol.PONG, pong))
+    }
+
+    // 5: valid BYE as first Host message confirms auth and terminates with existing semantics.
+    @Test
+    fun validByeAsFirstHostMessageConfirmsAuthenticationAndStops() {
+        val (creds, store) = newCredentials()
+        val host = newHost()
+        val delay = DelayRecorder()
+        val retryExhaustedCallbacks = AtomicInteger(0)
+        val hostSent = CountDownLatch(1)
+        host.onConnection = { s, _ ->
+            val input = s.getInputStream()
+            val out = s.getOutputStream()
+            s.soTimeout = 5000
+            handshake(input)
+            out.write(Protocol.encodeMessage(Protocol.BYE))
+            out.flush()
+            hostSent.countDown()
+            try { input.read() } catch (_: IOException) {}
+        }
+
+        val c = newConnection(host, store, delay, onRetryExhausted = { _, _ -> retryExhaustedCallbacks.incrementAndGet() })
+        c.start()
+        assertTrue(hostSent.await(4, TimeUnit.SECONDS))
+        val epoch = c.currentEpoch()
+        await(message = "BYE confirms auth (Token cleared) and terminates") {
+            creds.token.all { it == 0.toByte() } && !c.isReaderAlive()
+        }
+        Thread.sleep(250)
+        assertEquals("BYE after auth is terminal: no reconnect", 1, host.accepted.get())
+        assertTrue("BYE after auth must not wait/retry", delay.sleeps.isEmpty())
+        assertEquals(0, retryExhaustedCallbacks.get())
+        assertFalse(store.isAvailable())
+        assertEquals(0L, c.currentEpoch())
+        assertFalse("connection is terminal after BYE", c.isAuthenticatedEpoch(epoch))
+        c.send(Protocol.touch(0, 0, 1, 10, 10))
+        Thread.sleep(150)
+        assertEquals(1, host.accepted.get())
+        assertHostOk(host)
+        c.stop()
+    }
+
+    // 6: invalid CONFIG codec must not confirm auth.
+    @Test
+    fun invalidConfigCodecDoesNotConfirmAuthentication() {
+        verifyFirstHostMessageRejected(Protocol.encodeMessage(Protocol.CONFIG, configPayload(codec = 3)))
+    }
+
+    // 7: invalid CONFIG size must not confirm auth.
+    @Test
+    fun invalidConfigSizeDoesNotConfirmAuthentication() {
+        verifyFirstHostMessageRejected(Protocol.encodeMessage(Protocol.CONFIG, configPayload(width = 10)))
+    }
+
+    // 8: invalid FRAME keyframe flag must not confirm auth.
+    @Test
+    fun invalidFrameKeyframeFlagDoesNotConfirmAuthentication() {
+        verifyFirstHostMessageRejected(Protocol.encodeMessage(Protocol.FRAME, framePayload(keyframe = 2)))
+    }
+
+    // 9: invalid FRAME Annex B data must not confirm auth.
+    @Test
+    fun invalidFrameAnnexBDataDoesNotConfirmAuthentication() {
+        verifyFirstHostMessageRejected(
+            Protocol.encodeMessage(Protocol.FRAME, framePayload(accessUnit = byteArrayOf(0x11, 0x22, 0x33))),
+        )
+    }
+
+    // 10: CURSOR with trailing bytes must not confirm auth.
+    @Test
+    fun cursorWithTrailingBytesDoesNotConfirmAuthentication() {
+        verifyFirstHostMessageRejected(
+            Protocol.encodeMessage(Protocol.CURSOR, byteArrayOf(1, 0, 0, 10, 0, 20, 0)),
+        )
+    }
+
+    // 11: PONG with trailing bytes must not confirm auth.
+    @Test
+    fun pongWithTrailingBytesDoesNotConfirmAuthentication() {
+        val payload = ByteBuffer.allocate(9).putLong(5L).put(0).array()
+        verifyFirstHostMessageRejected(Protocol.encodeMessage(Protocol.PONG, payload))
+    }
+
+    // 12: BYE with payload must not confirm auth.
+    @Test
+    fun byeWithPayloadDoesNotConfirmAuthentication() {
+        verifyFirstHostMessageRejected(Protocol.encodeMessage(Protocol.BYE, byteArrayOf(0)))
+    }
+
+    // 13: a protocol error clears the Token and never reconnects (unknown type as first message).
+    @Test
+    fun unknownFirstHostMessageTypeClearsTokenAndStopsWithoutReconnect() {
+        verifyFirstHostMessageRejected(Protocol.encodeMessage(0x7F, byteArrayOf(0, 1, 2)))
     }
 
     // --- loopback fake Host ---

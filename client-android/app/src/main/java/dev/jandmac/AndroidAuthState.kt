@@ -93,6 +93,20 @@ class AndroidAuthState {
         return AuthDecision.ClearTokenAndStop
     }
 
+    /**
+     * A strict protocol parse failure before authentication. Unlike an ordinary EOF/IO error this
+     * is a terminal protocol error: clear the Token and stop reconnecting (the
+     * AUTH_IN_PROGRESS counter is left untouched). After authentication the Token is already
+     * consumed, so the event is ignored here and handled by the connection's terminal path.
+     */
+    fun onProtocolError(): AuthDecision = when (state) {
+        AuthState.AUTHENTICATING, AuthState.AUTH_IN_PROGRESS_RETRY -> {
+            state = AuthState.FAILED
+            AuthDecision.ClearTokenAndStop
+        }
+        else -> AuthDecision.Ignored
+    }
+
     /** The first valid Host application message proves authentication succeeded. */
     fun onAuthenticated(): AuthDecision {
         if (state != AuthState.AUTHENTICATING) return AuthDecision.Ignored

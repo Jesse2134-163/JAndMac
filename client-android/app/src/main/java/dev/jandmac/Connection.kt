@@ -108,6 +108,9 @@ class Connection(
 
     internal fun isEpochCurrent(epoch: Long): Boolean = running && currentEpoch == epoch
 
+    /** True only once the first strictly valid Host message confirmed auth on [epoch]. */
+    internal fun isAuthenticatedEpoch(epoch: Long): Boolean = running && authenticatedEpoch == epoch
+
     internal fun isReaderAlive(): Boolean = reader.isAlive
 
     /** Normal outgoing messages are gated until the first valid Host message proved auth success. */
@@ -232,13 +235,18 @@ class Connection(
                     terminal = true
                 }
             } catch (e: ProtocolException) {
+                // A strict protocol parse failure is NOT an ordinary EOF: it must never be merged
+                // with the keep-Token reconnect path. After authentication the Token is already
+                // consumed and the connection is terminal; before authentication the Token is
+                // cleared and no further reconnect is attempted.
                 Log.w(Protocol.TAG, "protocol error during connection: ${e.message}")
                 if (authState.state == AuthState.AUTHENTICATED) {
                     authState.onDisconnected()
                     terminal = true
-                } else if (running) {
-                    authState.onDisconnected()
                 } else {
+                    // Pre-auth protocol error: terminal, Token cleared, no retry.
+                    authState.onProtocolError()
+                    credentials.zeroize()
                     terminal = true
                 }
             } finally {
@@ -272,15 +280,20 @@ class Connection(
         while (running && currentEpoch == epoch) {
             val type = input.readUnsignedByte()
             val length = input.readInt()
-            if (length < 0 || length > Protocol.MAX_MESSAGE) throw IOException("bad message length $length")
+            if (length < 0 || length > Protocol.MAX_MESSAGE) {
+                throw ProtocolException(Protocol.ErrorCode.MESSAGE_TOO_LARGE, "bad message length $length")
+            }
             val payload = ByteArray(length)
             input.readFully(payload)
             if (authenticatedEpoch != epoch) {
                 if (type == Protocol.ERROR_TO_CLIENT) {
                     return handleAuthError(epoch, payload)
                 }
-                validatePreAuthHostMessage(type, length)
-                // First valid Host application message: authentication succeeded (no AUTH_OK).
+                // First Host message before auth: full strict v3 validation via the existing
+                // parseHostMessage(). Only a completely valid message proves authentication
+                // succeeded (there is no AUTH_OK); invalid fields/lengths/trailing bytes throw
+                // ProtocolException and are handled as a terminal protocol error, never as auth.
+                parseHostMessage(type, payload)
                 authState.onAuthenticated()
                 credentials.zeroize()
                 authenticatedEpoch = epoch
@@ -352,17 +365,6 @@ class Connection(
             }
         }
         return Outcome.TERMINAL
-    }
-
-    private fun validatePreAuthHostMessage(type: Int, length: Int) {
-        when (type) {
-            Protocol.CONFIG -> if (length < 11) throw IOException("bad CONFIG length $length")
-            Protocol.FRAME -> if (length < 10) throw IOException("bad FRAME length $length")
-            Protocol.CURSOR -> if (length < 6) throw IOException("bad CURSOR length $length")
-            Protocol.PONG -> if (length < 8) throw IOException("bad PONG length $length")
-            Protocol.BYE -> {}
-            else -> throw IOException("unknown message type $type")
-        }
     }
 
     private fun handleAuthError(epoch: Long, payload: ByteArray): Outcome {
