@@ -41,5 +41,6 @@ android {
 }
 
 dependencies {
-    // Intentionally empty: the Kotlin plugin adds kotlin-stdlib itself.
+    // Local JVM unit tests only (never enters APK runtime classpath).
+    testImplementation("junit:junit:4.13.2")
 }

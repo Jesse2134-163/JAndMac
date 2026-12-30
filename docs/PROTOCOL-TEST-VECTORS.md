@@ -1,14 +1,14 @@
 # JAndMac 协议测试向量（V1 基线）
 
-**状态：** V1 目标测试向量（M0-004 文档同步；**尚无自动化测试代码**）  
+**状态：** V1 测试向量（M5-007B-02 已在 Swift XCTest 与 Android JUnit4 落地纯协议层自动化测试；**连接层尚未启用 AUTH/ERROR**）
 **协议规范：** [`docs/PROTOCOL.md`](PROTOCOL.md)  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)  
 **实现设计与测试覆盖矩阵：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（§9 覆盖矩阵 T-01–T-22）
 
 > 说明：
 > - 所有十六进制字节按线上顺序书写，多字节整数为大端。
-> - 标注【已实现】的合法消息当前 `35ae202` 两端可以收发；标注【V1 目标】的 `AUTH`/`ERROR` 尚未实现。
-> - 标注【拒绝】的向量是 **V1 严格校验目标**：当前 `35ae202` 仅做全局 16 MiB 与少量最小长度检查，**尚不能**全部拒绝（例如尾随字节、字段范围、消息顺序）；实现 M5-007 后必须以这些向量通过自动化测试。
+> - 标注【已实现】的合法消息两端可以收发；标注【V1 目标】的 `AUTH`/`ERROR` 已在 **M5-007B-02 纯协议层**实现（编解码/严格校验/分帧），但**连接层尚未启用 AUTH/ERROR**，不得视为已上线认证。
+> - 标注【拒绝】的向量已在 **M5-007B-02 纯协议层**自动化测试中按预期拒绝（长度、字段范围、尾随字节、方向、UTF-8、分帧边界）；消息顺序/状态向量 O1–O11 仍依赖后续连接层 AuthGate 实现。
 > - 字节串中的换行仅用于阅读分组；实际传输为连续字节流。
 
 ---
@@ -23,7 +23,7 @@
 01 00 00 00 0B 00 03 09 60 0D 40 01 A4 90 03 01
 ```
 
-### 1.2 `HELLO` v2 / v1【Host best-effort 兼容路径，需测试后才可声称】
+### 1.2 `HELLO` v2 / v1【V1 正式产品不再承诺；纯协议层必须拒绝，返回 `UNSUPPORTED_VERSION`】
 
 v2（载荷 11 字节；`version=2`）：
 
@@ -104,7 +104,7 @@ PONG: 85 00 00 00 08 00 00 00 00 00 0F 42 40
 87 00 00 00 06 01 00 80 00 40 00
 ```
 
-### 1.11 `AUTH`【V1 目标，尚未实现】
+### 1.11 `AUTH`【纯协议层已实现并自动化验证；连接层未启用】
 
 `method=1`、`tokenLength=32 (0x0020)`、token 示例 `00 01 ... 1F`（32 字节）；载荷 `3+32=35 (0x23)` 字节。
 
@@ -112,7 +112,7 @@ PONG: 85 00 00 00 08 00 00 00 00 00 0F 42 40
 06 00 00 00 23 01 00 20 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 17 18 19 1A 1B 1C 1D 1E 1F
 ```
 
-### 1.12 `ERROR`【V1 目标，尚未实现】
+### 1.12 `ERROR`【纯协议层已实现并自动化验证；连接层未启用】
 
 Host → Android：`code=0x0002 (AUTH_FAILED)`、消息 `"auth failed"`（11 = `0x000B` 字节）；载荷 `4+11=15 (0x0F)` 字节：
 
@@ -203,6 +203,8 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 ---
 
 ## 4. 自动化测试落地要求（M5-007 任务）
+
+**M5-007B-02 已落地（纯协议层，各 20 个测试用例）：** Swift `host-mac/Tests/JAndMacProtocolTests/`（XCTest，`swift test --package-path host-mac --disable-sandbox`）；Kotlin `client-android/app/src/test/java/dev/jandmac/`（JUnit4，`:app:testDebugUnitTest`）。覆盖 1.1–1.12、1.2 拒绝、N1–N24、AUTH 固定 Token 双端逐字节一致、ERROR 长度 0/512/513 与非法 UTF-8、头大小端、零载荷、16 MiB 边界与超限、短读/粘包/跨包/EOF、未知类型、尾随字节与全部字段边界。**连接层 O1–O11、T-01..T-25 仍待后续子阶段实现与验收。**
 
 - 协议编解码函数应可在不启动网络/显示器的情况下进行单元测试（Swift + Kotlin 两端各自实现基于上述向量的编解码/校验测试）。
 - 至少覆盖：每条合法消息 round-trip；N1–N24；O1–O11；第 3 节分帧边界（可用内存管道/ByteArrayInputStream/流式测试）；`Length` 上限边界；错误码/`ERROR` 文本长度上限。

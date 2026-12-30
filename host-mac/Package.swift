@@ -20,5 +20,10 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
             ]
         ),
+        .testTarget(
+            name: "JAndMacProtocolTests",
+            dependencies: ["jandmac"],
+            path: "Tests/JAndMacProtocolTests"
+        ),
     ]
 )

@@ -64,6 +64,18 @@ cd ..
 make -C gui-mac
 ```
 
+### 协议单元测试（M5-007B-02 起）
+
+```bash
+# Swift XCTest（纯协议层，无需显示器/网络）
+swift test --package-path host-mac --disable-sandbox
+
+# Android JUnit4 本地 JVM 测试（不连接真实设备）
+cd client-android && source ../scripts/env.sh && ./gradlew --no-daemon :app:testDebugUnitTest
+```
+
+> 本机 SwiftPM manifest 编译需要 `--disable-sandbox`（`sandbox_apply: Operation not permitted`）。JUnit4 仅作为 `testImplementation` 依赖，不进入 APK runtime classpath。
+
 ### Host 构建细节
 
 - `host-mac/Makefile` 先 `swift build -c release`，再把 `.build/release/jandmac` 放入 `JAndMacHost.app/Contents/MacOS/`。
@@ -130,16 +142,16 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 
 - `HELLO 0x01`（手机 → Mac）：`u16 version, u16 width, u16 height, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities`（v3 精确 11 字节）。
   - `capabilities bit0`：手机支持独立光标覆盖层。
-  - V1 正式支持 Host v3 ↔ Android v3。Host 对 v1（10 字节载荷）/ v2（11 字节载荷）客户端仅保留**经测试验证的 best-effort** 兼容路径；Host 当前接受 `version ∈ {1, 2, 3}`，其它版本应明确拒绝报错。未通过测试向量的旧客户端兼容不得对外承诺。
+  - **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，**正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺**，不存在未认证降级通道；纯协议层对 `version != 3` 返回 `UNSUPPORTED_VERSION`。不修改 ADR-0001 已 Accepted 的决策正文，不宣称未经测试的兼容性。
   - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；当前 `35ae202` 仅按本地 `Protocol.VERSION=3` 判断布局，是已知待修复缺陷（计划 M5-007）。
-- `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`；v2 无两个 pt 字段；v1 无 fps 字节。当前 Android 客户端为 v3，Host 按手机上报的 version 选择布局——这只是 Host 侧对旧客户端的 best-effort 路径，**不是双向向后兼容承诺**。
+- `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`；v2 无两个 pt 字段；v1 无 fps 字节。**V1 正式产品仅使用 v3 布局**，旧布局不再承诺支持。
   - `displayWpt/displayHpt` 是虚拟显示器的点尺寸（`CGDisplayBounds`），手机据此把光标按与桌面相同的比例渲染（1:1 视频时箭头 = 28×40 pt × 屏幕像素密度）。
 - `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。最小模型；codec 由当前生效的 `CONFIG` 决定，无通用 ACK；但 Android 解码器 `configure()` 失败必须通过 `ERROR` 反馈 Host（V1 目标）。
 - `CURSOR 0x87`（Mac → 手机，仅 `HELLO.version >= 2` 且客户端 `capabilities bit0` 开启）：`u8 visible, u8 shape, u16 x, u16 y`。坐标按虚拟显示器边界归一化为 `0..65535`；`shape=0` 深色箭头（浅色内容用），`shape=1` 浅色箭头（深色内容用）。
-- **V1 目标（尚未实现，计划 M5-007～M5-009）**：
+- **M5-007B-02 纯协议层已实现（连接层尚未启用，计划 M5-007 后续子阶段）**：
   - `AUTH 0x06`（手机 → Mac）：每会话随机 32 字节 Token 认证；认证成功前禁止创建/修改虚拟显示器、启动采集/编码或接受输入；5 s 超时；每个 Token 最多 3 次认证尝试，认证失败只关闭当前 TCP 连接、Token 不立即失效，失败次数跨 TCP 连接累计，第 3 次失败立即作废并需 GUI 生成新 Token；认证成功后 Token 立即消费并绑定连接，此后断开/停止/会话结束才立即失效；并发认证以 `AUTH_IN_PROGRESS` 拒绝且不计失败次数；Android 断线或认证失败后等待 GUI 下发并确认取得新 Token 再重连；Token 不写入日志/普通命令行参数/不受限制的环境变量。安全下发与确认流程见 `docs/ARCHITECTURE.md` §6.3、生命周期见 `docs/PROTOCOL.md` §5.2。`adb push` 成功不等于 Android 已取得 Token，需明确的读取/取得确认。
   - `ERROR`（手机 → Mac `0x07` / Mac → 手机 `0x83`）：最小错误反馈，错误码见 `docs/PROTOCOL.md` §5.11；解码 configure/运行失败、编码/采集/显示器失败等必须反馈，禁止静默黑屏。
-  - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。当前 `35ae202` 仅做全局 16 MiB 与少量最小长度检查。
+  - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。纯协议层已完成编解码/长度/范围/尾随字节/分帧校验与自动化测试；连接层 `Server.swift` / `Connection.kt` 仍仅有 16 MiB 与少量最小长度检查，消息顺序/状态矩阵待后续子阶段。
 - `STYLUS` 延后 V2/M7；`QUALITY` 延后 V1.5/M6，V1 不分配其类型值。
 
 ### 5.2 光标为什么不拖影
@@ -157,7 +169,7 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 
 **位图与样式（v3）**：安卓端不再自绘箭头，`CursorView` 渲染从系统 `NSCursor.arrow` 位图提取的 PNG（`drawable-nodpi/cursor_arrow_dark.png` 系统原版；`cursor_arrow_light.png` 为 premultiplied 反相 `p' = a - p`，用于深色背景），自带 macOS 的白色描边与柔和阴影；hotspot (5,5) pt 以 `5/28`、`5/40` 比例 inset，任何缩放下尖端都对准指针位置。深浅自适应：Host `Capturer.luminance(nx:ny:)` 从 NV12 Y 平面读指针右下方补丁的平均亮度（video-range 16…235），`CursorTracker` 每 8 次轮询（约 16 Hz）采样一次，带滞回切换——亮度 <0.42 切浅色箭头（shape 1），>0.58 切回深色箭头（shape 0）。尺寸：CONFIG v3 下发虚拟屏 pt 尺寸，手机按 `videoWidth / displayWidthPt` 缩放视图，1:1 全屏时箭头与 Mac 逐像素同大；未知 pt 时回退固定 14×21 dp。
 
-v1 客户端或未声明能力位的客户端：Host 使用 `showsCursor=true`，不发送 `CURSOR`；Host 的旧布局构造路径会按版本不写 fps 字节（v1）。该路径仅是 Host 侧 best-effort 兼容，需经协议测试向量验证后才可声称支持；V1 正式基线为 v3，不承诺 Android v3 兼容旧 Host。
+未声明能力位的 v3 客户端：Host 使用 `showsCursor=true`，不发送 `CURSOR`。V1 正式基线为 v3，不承诺兼容旧 v1/v2 客户端，也不承诺 Android v3 兼容旧 Host。
 
 ### 5.3 视频 latest-frame-wins
 

@@ -167,9 +167,11 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 - Host 仅绑定 `127.0.0.1`，避免局域网直接访问（保留）。
 - GUI 启动前检查 `adb devices` 中存在 `device`（已授权）状态的设备，并安装/启动自身 APK。
 - **没有应用层认证**：任何能连接 `127.0.0.1:27183` 的本机进程，或手机上有网络权限的应用经 `adb reverse` 访问该回环端口，都可发送 `HELLO`/`TOUCH`/`RESIZE` 触发虚拟屏创建、采集编码、输入注入（若辅助功能已授权）。`adb` 授权只说明设备被允许调试，不等于连接端身份可信。
-- 除 16 MiB 上限与若干最小长度外无严格校验（`docs/PROTOCOL.md` §7）。
+- 连接层实际收包流程仍仅有 16 MiB 上限与若干最小长度检查；`Protocol.swift` / `Protocol.kt` 纯协议层已具备 §7 严格校验与 AUTH/ERROR 编解码（M5-007B-02，附自动化测试），尚未接入连接层。
 
-### 6.2 V1 目标：每会话随机 Token + AUTH（【V1 目标】，尚未实现）
+### 6.2 V1 目标：每会话随机 Token + AUTH（【V1 目标】；纯协议层已实现，连接层尚未启用）
+
+> **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺，不存在未认证降级通道；不修改 ADR-0001 已 Accepted 的决策正文。纯协议层已实现 AUTH/ERROR 编解码、v3 严格校验与分帧测试，但 `Server.swift` / `Connection.kt` 连接层尚未接入 AUTH，不得据此宣称认证已启用。
 
 - 每次 GUI 投屏会话生成新的 32 字节（256 bit）随机 token（CSPRNG）；Token 生命周期状态（`Created / Delivered / Authenticating / Authenticated / Invalidated`）与转换以 `docs/PROTOCOL.md` §5.2、§5.2.1 为准。
 - 认证成功前 Host 不得调用任何会产生副作用的 `Session` 逻辑（建屏、采集、编码、输入）；**认证成功后** Token 才被消费（`Authenticated`）并绑定到该 TCP 连接，其他连接不可复用。
