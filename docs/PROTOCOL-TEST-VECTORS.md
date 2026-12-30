@@ -1,13 +1,13 @@
 # JAndMac 协议测试向量（V1 基线）
 
-**状态：** V1 测试向量（M5-007B-02 已在 Swift XCTest 与 Android JUnit4 落地纯协议层自动化测试；M5-007B-03 已增加 Host AuthGate 单元测试与回环集成测试（Swift 共 49 tests）；**Android 连接层与 GUI Token 交付尚未接入**）
+**状态：** V1 测试向量（M5-007B-02 已在 Swift XCTest 与 Android JUnit4 落地纯协议层自动化测试；M5-007B-03 已增加 Host AuthGate 单元测试与回环集成测试；M5-007C 已增加 GUI `GuiAuthSession` 状态机/状态行解析与 `HostProcess` stdin/stdout/stderr 管道测试（Host 56 tests + GUI 29 tests）；**Android 连接层 AUTH 首发与 Android Token 读取/ack 尚未接入**）
 **协议规范：** [`docs/PROTOCOL.md`](PROTOCOL.md)  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)  
 **实现设计与测试覆盖矩阵：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（§9 覆盖矩阵 T-01–T-22）
 
 > 说明：
 > - 所有十六进制字节按线上顺序书写，多字节整数为大端。
-> - 标注【已实现】的合法消息两端可以收发；标注【V1 目标】的 `AUTH`/`ERROR` 已在 **M5-007B-02 纯协议层**实现（编解码/严格校验/分帧），M5-007B-03 起 **Host 侧 `Server`+`AuthGate` 已强制 AUTH**；**Android 连接层与 GUI Token 交付尚未接入**，真机端到端认证待 M5-007C/D，不得宣称三端认证已上线。
+> - 标注【已实现】的合法消息两端可以收发；标注【V1 目标】的 `AUTH`/`ERROR` 已在 **M5-007B-02 纯协议层**实现（编解码/严格校验/分帧），M5-007B-03 起 **Host 侧 `Server`+`AuthGate` 已强制 AUTH**，M5-007C 起 **GUI 侧 Token 生成/stdin 交付/ACK/状态机已接入**；**Android 连接层 AUTH 首发与 Android Token 读取/ack 尚未接入**，真机端到端认证待 M5-007D，不得宣称三端认证已上线。
 > - 标注【拒绝】的向量已在 **M5-007B-02 纯协议层**自动化测试中按预期拒绝（长度、字段范围、尾随字节、方向、UTF-8、分帧边界）；消息顺序/状态向量 O1–O11 仍依赖后续连接层 AuthGate 实现。
 > - 字节串中的换行仅用于阅读分组；实际传输为连续字节流。
 

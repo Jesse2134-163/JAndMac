@@ -64,11 +64,14 @@ cd ..
 make -C gui-mac
 ```
 
-### 协议单元测试与 Host AuthGate 测试（M5-007B-02 起）
+### 协议单元测试与 Host AuthGate / GUI 交付测试（M5-007B-02 起）
 
 ```bash
 # Swift XCTest（纯协议层 + AuthGate 单元/回环集成测试，无需真实显示器）
 swift test --package-path host-mac --disable-sandbox
+
+# GUI XCTest（GuiAuthSession 状态机/状态行解析 + HostProcess stdin/stdout/stderr 管道测试）
+swift test --package-path gui-mac --disable-sandbox
 
 # Android JUnit4 本地 JVM 测试（不连接真实设备）
 cd client-android && source ../scripts/env.sh && ./gradlew --no-daemon :app:testDebugUnitTest

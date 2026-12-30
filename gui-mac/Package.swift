@@ -14,7 +14,13 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("Security"),
             ]
+        ),
+        .testTarget(
+            name: "JAndMacGUITests",
+            dependencies: ["JAndMacGUI"],
+            path: "Tests/JAndMacGUITests"
         ),
     ]
 )

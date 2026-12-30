@@ -1,7 +1,7 @@
 # JAndMac 协议规范（V1 线协议基线）
 
 **状态：** V1 目标规范（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
-**对应代码基线：** Git `main` 提交 `16e8599`（M5-007B-02 纯协议层 + M5-007B-03 macOS Host 侧 AuthGate/Token 生命周期/认证前副作用隔离已实现；**Android `Connection.kt` 与 GUI Token 交付（M5-007C）尚未接入**）  
+**对应代码基线：** Git `main` 提交 `6374390` + M5-007C 未提交修改（M5-007B-02 纯协议层 + M5-007B-03 macOS Host 侧 AuthGate/Token 生命周期/认证前副作用隔离 + M5-007C GUI Token CSPRNG 生成 → stdin 管道交付 → `TOKEN_LOADED`/`TOKEN_DELIVERED` ACK、`DELIVERED`/`INVALIDATE` 控制、`AUTH_OK`/`SESSION_ONLINE` 状态读取与 generation/attempt 隔离已实现；**Android `Connection.kt` AUTH 首发与 Android Token 读取仍待 M5-007D**）
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
 **测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
 **M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）
@@ -13,7 +13,8 @@
 > - **【已实现】**：当前代码基线（`4a9732a`）中 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Connection.kt` 已经具备的行为。
 > - **【V1 目标】**：M0-003 已决策、但截至本文件编写时**尚未实现**的 V1 要求（AUTH 连接层状态机、CONFIG 布局协商、解码失败反馈与运行时回退等）。
 > - **纯协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已完成并有自动化测试。
-> - **Host 侧 AUTH 已启用（M5-007B-03）**：`Server.swift` + `AuthGate.swift` 已强制 AUTH（从 stdin 管道读取 32B Token 首行与 `DELIVERED`/`INVALIDATE` 控制行；唯一认证槽、常数时间比较、5s 绝对 deadline、跨连接 3 次失败作废、30s TTL、认证成功即消费并绑定连接、认证前不调用 `Session` / 不建屏 / 不采集 / 不创建编码器 / 不处理输入）。**Android `Connection.kt` 仍未首发 AUTH，GUI 仍未生成/交付 Token（M5-007C），因此当前分阶段状态下属 Host 已强制认证、端到端真机投屏需待 M5-007C/D；不得宣称 Android/GUI 认证链路已完成。** 下文历史条目中"连接层尚未接入/尚未启用 AUTH"均特指 Android 与 GUI 交付侧。
+> - **Host 侧 AUTH 已启用（M5-007B-03）**：`Server.swift` + `AuthGate.swift` 已强制 AUTH（从 stdin 管道读取 32B Token 首行与 `DELIVERED`/`INVALIDATE` 控制行；唯一认证槽、常数时间比较、5s 绝对 deadline、跨连接 3 次失败作废、30s TTL、认证成功即消费并绑定连接、认证前不调用 `Session` / 不建屏 / 不采集 / 不创建编码器 / 不处理输入）。
+> - **GUI ↔ Host Token 交付已启用（M5-007C）**：`gui-mac` 使用 `SecRandomCopyBytes` 生成 32 字节 Token（不落日志/配置/argv/env），通过继承 stdin 管道首行写入 64 hex；只在收到当前 Host 实例/attempt 的 `TOKEN_LOADED` ACK 后才写 `DELIVERED`；解析 Host stdout 的 token-free 状态行（`AUTH_OK` 只进入 authenticated，`SESSION_ONLINE` 才设置 `.running`）；10s 交付超时、30s TTL、`INVALIDATE` 生命周期与 generation/attempt 隔离已实现。**Android `Connection.kt` 仍以 HELLO 首发且不读取 Token，端到端真机投屏与 Android 文件 ack 交付需待 M5-007D；不得宣称 Android 认证链路已完成。** 下文历史条目中"连接层尚未接入/尚未启用 AUTH"均特指 Android 侧。
 >
 > 阅读或实现时不得把【V1 目标】当作现有能力，也不得未经任务授权直接修改源码。协议实现任务完成后，应把对应条目标记为【已实现】。
 

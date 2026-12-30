@@ -1,13 +1,13 @@
 # JAndMac 架构说明（V1 基线）
 
 **状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
-**代码基线：** Git `main` 提交 `16e8599` + M5-007B-03 未提交修改（Host 侧 AuthGate 已实现并强制 AUTH；Android 连接层与 GUI Token 交付仍属 M5-007C 待接入）  
+**代码基线：** Git `main` 提交 `6374390` + M5-007C 未提交修改（Host 侧 AuthGate 已强制 AUTH；GUI Token CSPRNG 生成/stdin 管道交付/ACK/状态行解析/状态机已实现；Android 连接层 AUTH 首发与 Android Token 读取仍待 M5-007D）
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
 **协议细节：** [`docs/PROTOCOL.md`](PROTOCOL.md)
 
 > **阅读说明**
 >
-> - **【现状】**：M5-007B-02 已完成纯协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`。**Android `Connection.kt` 与 GUI Token 交付（M5-007C）尚未接入，端到端认证暂不可用。**
+> - **【现状】**：M5-007B-02 已完成纯协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`；M5-007C 已在 GUI 侧接入 **`GuiAuthSession`** + `HostProcess` 分离 stdout/stderr 管道：`SecRandomCopyBytes` 生成 32 字节 Token、stdin 管道首行交付、`TOKEN_LOADED` ACK 后才发 `DELIVERED`、10s 交付超时、30s TTL、`INVALIDATE` 生命周期、token-free 状态行解析（`AUTH_OK` ≠ `SESSION_ONLINE`，仅 `SESSION_ONLINE` 置 `.running`）与 generation/sessionID/attempt 隔离。**Android `Connection.kt` AUTH 首发与 Android Token 读取/ack（M5-007D）尚未接入，端到端认证暂不可用。**
 > - **【V1 目标】**：M0-003 已决策、连接层与运行时尚未实现的要求（AUTH 状态机与 Token 生命周期、严格校验接入连接层、ERROR 运行时处理、状态机/恢复、编解码回退、Android 状态 UI 等）。
 > - 本文件不替代逐项源码审计（见 [`IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md)），只说明架构、边界、数据流与目标约束。
 

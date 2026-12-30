@@ -77,8 +77,9 @@ final class AppState: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private let bg = DispatchQueue(label: "dev.jandmac.appstate", qos: .userInitiated)
-    private let generationLock = NSLock()
-    private var generation = 0
+    private let auth = GuiAuthSession()
+    private var lastSyncedAuthState: GuiAuthState = .stopped
+    private var authTimer: DispatchSourceTimer?
     private var timer: Timer?
     private var tick = 0
     private var hostProcess: HostProcess?
@@ -384,10 +385,21 @@ final class AppState: ObservableObject {
         activeSerial = device.serial
         missingDeviceTicks = 0
         lastSeenPhoneID = nil
-        let attempt = bumpGeneration()
+        let tokenResult = auth.startNewSession(now: now())
+        let attempt: Int
+        switch tokenResult {
+        case .success(let tokenAttempt):
+            attempt = tokenAttempt.generation
+        case .failure:
+            phase = .failed("无法生成会话凭据")
+            appendLog(.error, "无法生成会话凭据")
+            return
+        }
+        lastSyncedAuthState = auth.currentState
         let settingsCopy = settings
         let mirrorCopy = mode == .mirror
         phase = .starting("检查权限…")
+        startAuthTimer()
         appendLog(.system, "开始投屏：\(device.displayName)（\(device.serial)），\(settingsCopy.summary)，\(mode.title)模式")
         bg.async { [weak self] in
             self?.runStart(attempt: attempt, host: host, adb: adb, apk: apk,
@@ -411,9 +423,13 @@ final class AppState: ObservableObject {
             let accessibility = perms.accessibility == true ? "已授权" : "未授权"
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrent(attempt) else { return }
-                self.phase = .failed("需要授予 JAndMac Host 权限")
+                let message = "需要授予 JAndMac Host 权限"
+                self.phase = .failed(message)
                 self.appendLog(.error, "缺少权限：屏幕录制 \(screen)，辅助功能 \(accessibility)")
                 self.appendLog(.system, "点击“请求权限”，在系统设置中为 JAndMac Host 打开对应开关后重新开始投屏。")
+                _ = self.auth.failCurrent(reason: message, now: self.now())
+                self.lastSyncedAuthState = self.auth.currentState
+                self.stopAuthTimer()
             }
             return
         }
@@ -433,6 +449,16 @@ final class AppState: ObservableObject {
             }
         }
         guard accepted else { return }
+        proc.onStdoutLine = { [weak self, weak proc] line in
+            guard let self, let proc, self.hostProcess === proc else { return }
+            self.handleHostStdout(proc, line: line)
+        }
+        proc.onStdoutEOF = { [weak self, weak proc] in
+            guard let self, let proc, self.hostProcess === proc else { return }
+            let actions = self.auth.hostStdoutClosed(hostInstanceID: proc.instanceID, now: self.now())
+            self.applyAuthActions(actions, proc: proc)
+            self.syncPhaseFromAuth(proc: proc)
+        }
         do {
             try proc.start(
                 executable: host,
@@ -443,7 +469,7 @@ final class AppState: ObservableObject {
                 },
                 onExit: { [weak self, weak proc] status in
                     guard let self, let proc else { return }
-                    self.hostExited(proc, status: status)
+                    self.handleHostExit(proc, status: status)
                 }
             )
         } catch {
@@ -451,8 +477,20 @@ final class AppState: ObservableObject {
             return
         }
 
-        usleep(300_000)
-        guard isCurrent(attempt) else { abortStart(proc: proc, adb: adb, serial: serial); return }
+        // Send the Token through the inherited stdin pipe and wait for the Host load ACK
+        // (`TOKEN_LOADED`, bound to this Token generation/host instance). stdin write success
+        // alone never counts as delivery.
+        DispatchQueue.main.sync {
+            guard self.isCurrent(attempt), self.hostProcess === proc else { return }
+            let actions = self.auth.hostStarted(generation: attempt, hostInstanceID: proc.instanceID, now: self.now())
+            self.applyAuthActions(actions, proc: proc)
+            self.syncPhaseFromAuth(proc: proc)
+        }
+        guard waitForTokenDelivery(attempt: attempt) else {
+            guard isCurrent(attempt) else { return }
+            finishStartFailure(attempt, "Host 未确认会话凭据交付", proc: proc, adb: adb, serial: serial)
+            return
+        }
         guard proc.isRunning else {
             finishStartFailure(attempt, "Host 启动后立即退出，请确认已授予 JAndMac Host 权限并查看日志", proc: proc, adb: adb, serial: serial)
             return
@@ -486,23 +524,52 @@ final class AppState: ObservableObject {
         }
         guard isCurrent(attempt) else { abortStart(proc: proc, adb: adb, serial: serial); return }
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isCurrent(attempt) else { return }
-            self.phase = .running
-            self.appendLog(.success, "投屏已启动。可拖动右侧画布中的手机调整位置。")
-            self.refreshDevices()
-            self.refreshDisplays()
-            // The virtual display usually appears while phase was still .starting (auto-apply is
-            // deferred to .running so it cannot fight the host's display creation); place it now.
-            self.applyArrangementNow(announce: false)
+        // Do NOT set .running here: AUTH_OK only means authenticated; .running awaits
+        // SESSION_ONLINE (HELLO + display + stream all up) from the Host stdout status line.
+        DispatchQueue.main.sync {
+            guard self.isCurrent(attempt), self.hostProcess === proc else { return }
+            _ = self.auth.armSessionOnlineTimeout(generation: attempt, now: self.now())
+            self.syncPhaseFromAuth(proc: proc)
         }
+        postPhase(attempt, "等待手机端认证…")
+    }
+
+    /// Blocks the background start sequence until the Host load ACK moves the state machine out
+    /// of DELIVERING_TOKEN (or the attempt is cancelled/failed). The 10 s timeout itself is
+    /// enforced by `auth.tick` on the auth timer.
+    private func waitForTokenDelivery(attempt: Int) -> Bool {
+        let deadline = Date().addingTimeInterval(GuiAuthTimeouts.frozen.tokenDeliveryTimeout + 0.5)
+        while Date() < deadline {
+            if !isCurrent(attempt) { return false }
+            switch auth.currentState {
+            case .deliveringToken, .startingHost:
+                break
+            case .tokenDelivered, .authenticating, .authenticated, .sessionOnline:
+                return true
+            case .failed, .stopped, .stopping:
+                return false
+            }
+            usleep(20_000)
+        }
+        DispatchQueue.main.sync {
+            guard self.isCurrent(attempt) else { return }
+            let actions = self.auth.tick(now: self.now())
+            self.applyAuthActions(actions, proc: self.hostProcess)
+            self.syncPhaseFromAuth(proc: self.hostProcess)
+        }
+        return false
     }
 
     func stop(reason: String? = nil) {
         guard phase.isActive, phase != .stopping else { return }
-        invalidateGeneration()
         let proc = hostProcess
         hostProcess = nil
+        // Invalidate the Token through the stdin control line before SIGINT, and make every
+        // late callback from this attempt stale.
+        let actions = auth.beginStop(now: now())
+        applyAuthActions(actions, proc: proc, allowStopHost: false)
+        lastSyncedAuthState = auth.currentState
+        stopAuthTimer()
         let serial = activeSerial.isEmpty ? (currentDevice?.serial ?? "") : activeSerial
         let adb = resources.adb
         phase = .stopping
@@ -511,6 +578,8 @@ final class AppState: ObservableObject {
             proc?.stop(timeout: 4)
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.auth.finishStop()
+                self.lastSyncedAuthState = self.auth.currentState
                 if self.phase == .stopping {
                     self.phase = .idle
                     self.appendLog(.system, reason ?? "已停止投屏")
@@ -524,42 +593,154 @@ final class AppState: ObservableObject {
     /// Called by the AppDelegate on quit: blocks briefly and leaves no phone activity, reverse port
     /// or virtual display behind.
     func cleanupForTermination() {
-        invalidateGeneration()
         let proc = hostProcess
         hostProcess = nil
+        let actions = auth.beginStop(now: now())
+        applyAuthActions(actions, proc: proc, allowStopHost: false)
+        lastSyncedAuthState = auth.currentState
+        stopAuthTimer()
         let serial = activeSerial.isEmpty ? (currentDevice?.serial ?? "") : activeSerial
         if let adb = resources.adb, !serial.isEmpty {
             DeviceManager.cleanup(adb: adb, serial: serial)
         }
         proc?.stop(timeout: 3)
+        auth.finishStop()
+        lastSyncedAuthState = auth.currentState
         phase = .idle
     }
 
-    private func hostExited(_ proc: HostProcess, status: Int32) {
+    private func handleHostExit(_ proc: HostProcess, status: Int32) {
         guard hostProcess === proc else { return }
-        guard phase == .running || isStartingPhase else { return }
-        hostProcess = nil
-        invalidateGeneration()
+        let actions = auth.hostExited(hostInstanceID: proc.instanceID, status: status, now: now())
+        applyAuthActions(actions, proc: proc, allowStopHost: false)
+        syncPhaseFromAuth(proc: proc)
+    }
+
+    private func handleHostStdout(_ proc: HostProcess, line: String) {
+        let actions = auth.handleStdoutLine(line, hostInstanceID: proc.instanceID, now: now())
+        applyAuthActions(actions, proc: proc)
+        syncPhaseFromAuth(proc: proc)
+    }
+
+    /// Executes state-machine commands. Token/control lines are written verbatim to the Host
+    /// stdin pipe; nothing here logs Token contents.
+    private func applyAuthActions(_ actions: [AuthAction], proc: HostProcess?, allowStopHost: Bool = true) {
+        for action in actions {
+            switch action {
+            case .writeTokenLine(let hex):
+                guard let proc else { continue }
+                if !proc.writeLine(hex) {
+                    let failure = auth.hostWriteFailed(hostInstanceID: proc.instanceID, now: now())
+                    applyAuthActions(failure, proc: proc, allowStopHost: allowStopHost)
+                    syncPhaseFromAuth(proc: proc)
+                    return
+                }
+            case .writeControlLine(let control):
+                guard let proc else { continue }
+                if !proc.writeLine(control) && control == "DELIVERED" {
+                    let failure = auth.hostWriteFailed(hostInstanceID: proc.instanceID, now: now())
+                    applyAuthActions(failure, proc: proc, allowStopHost: allowStopHost)
+                    syncPhaseFromAuth(proc: proc)
+                    return
+                }
+            case .closeStdin:
+                proc?.closeStdin()
+            case .stopHost:
+                if allowStopHost, let proc {
+                    bg.async { proc.stop(timeout: 3) }
+                }
+            }
+        }
+    }
+
+    private func syncPhaseFromAuth(proc: HostProcess?) {
+        let state = auth.currentState
+        guard state != lastSyncedAuthState else { return }
+        lastSyncedAuthState = state
+        switch state {
+        case .startingHost, .stopping:
+            break
+        case .deliveringToken:
+            if phase != .stopping && phase != .running { phase = .starting("正在交付会话凭据…") }
+        case .tokenDelivered:
+            if phase != .stopping && phase != .running { phase = .starting("等待手机端认证…") }
+        case .authenticating:
+            if phase != .stopping && phase != .running { phase = .starting("正在认证…") }
+        case .authenticated:
+            if phase != .stopping && phase != .running { phase = .starting("等待会话上线…") }
+        case .sessionOnline:
+            guard phase != .stopping else { return }
+            phase = .running
+            appendLog(.success, "投屏已启动。可拖动右侧画布中的手机调整位置。")
+            refreshDevices()
+            refreshDisplays()
+            applyArrangementNow(announce: false)
+        case .stopped:
+            stopAuthTimer()
+            if phase == .stopping { phase = .idle }
+        case .failed(let message):
+            failSession(message: message, proc: proc)
+        }
+    }
+
+    private func failSession(message: String, proc: HostProcess?) {
+        guard phase != .stopping else { return }
+        if case .failed = phase { return }
+        if let proc, hostProcess === proc { hostProcess = nil }
+        phase = .failed(message)
+        appendLog(.error, message)
+        stopAuthTimer()
         let adb = resources.adb
         let serial = activeSerial
-        phase = .failed("Host 进程已退出（\(status)）")
-        appendLog(.error, "Host 进程意外退出（退出码 \(status)）。请查看日志或重新开始投屏。")
-        if let adb, !serial.isEmpty {
-            bg.async { DeviceManager.cleanup(adb: adb, serial: serial) }
+        if let adb, !serial.isEmpty { bg.async { DeviceManager.cleanup(adb: adb, serial: serial) } }
+        if let proc { bg.async { proc.stop(timeout: 3) } }
+    }
+
+    private func startAuthTimer() {
+        stopAuthTimer()
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(20))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                guard self.auth.isActive else { return }
+                let actions = self.auth.tick(now: self.now())
+                guard !actions.isEmpty else { return }
+                self.applyAuthActions(actions, proc: self.hostProcess)
+                self.syncPhaseFromAuth(proc: self.hostProcess)
+            }
         }
+        t.resume()
+        authTimer = t
+    }
+
+    private func stopAuthTimer() {
+        authTimer?.cancel()
+        authTimer = nil
     }
 
     private func finishStartFailure(_ attempt: Int, _ message: String, proc: HostProcess? = nil,
                                     adb: URL? = nil, serial: String? = nil) {
+        let wasCurrent = isCurrent(attempt)
+        if wasCurrent {
+            let actions = auth.failCurrent(reason: message, now: now())
+            if let proc {
+                applyAuthActions(actions.filter { $0 != .stopHost }, proc: proc, allowStopHost: false)
+            }
+        }
         if let adb, let serial, !serial.isEmpty {
             DeviceManager.cleanup(adb: adb, serial: serial)
         }
         proc?.stop(timeout: 3)
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isCurrent(attempt) else { return }
+            guard let self, wasCurrent else { return }
             if let proc, self.hostProcess === proc { self.hostProcess = nil }
+            if case .failed = self.phase { return }
+            guard self.auth.currentState == .failed(message) else { return }
             self.phase = .failed(message)
             self.appendLog(.error, message)
+            self.lastSyncedAuthState = self.auth.currentState
+            self.stopAuthTimer()
         }
     }
 
@@ -582,24 +763,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    private var isStartingPhase: Bool {
-        if case .starting = phase { return true }
-        return false
-    }
-
-    private func bumpGeneration() -> Int {
-        generationLock.lock(); defer { generationLock.unlock() }
-        generation += 1
-        return generation
-    }
-
-    private func invalidateGeneration() {
-        generationLock.lock(); generation += 1; generationLock.unlock()
-    }
+    private func now() -> Double { GuiClock.now() }
 
     private func isCurrent(_ attempt: Int) -> Bool {
-        generationLock.lock(); defer { generationLock.unlock() }
-        return generation == attempt
+        auth.isCurrent(attempt)
     }
 
     // MARK: Arrangement actions
