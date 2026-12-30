@@ -242,6 +242,9 @@ final class RealHostRedeliveryTests: XCTestCase {
         let proc = HostProcess()
 
         let state = RealHostTestState()
+        // Serial event pipeline: every stdout line (auth state machine + stdin writes) and
+        // stderr line is processed on this queue, so teardown can use it as a barrier.
+        let eventQueue = DispatchQueue(label: "dev.jandmac.realhost.test.events")
 
         let listening = expectation(description: "host listening")
         let tokenADelivered = expectation(description: "Token A delivered")
@@ -267,26 +270,31 @@ final class RealHostRedeliveryTests: XCTestCase {
             }
         }
 
+        // Host lines arrive asynchronously; queue them onto `eventQueue` and return immediately.
+        // All auth processing, HostProcess writes and expectation fulfills happen serially there,
+        // never under the state lock.
         proc.onStdoutLine = { line in
-            guard state.admitStdout(line) else { return }
-            let parsedPort: UInt16? = {
-                guard let range = line.range(of: "listening on 127.0.0.1:") else { return nil }
-                let portText = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                return UInt16(portText)
-            }()
-            // Only stdout status lines drive the GUI state machine.
-            let actions = auth.handleStdoutLine(line, hostInstanceID: proc.instanceID, now: GuiClock.now())
-            let events = state.noteStatus(HostStatusParser.parse(line), parsedPort: parsedPort)
-            apply(actions)
-            if events.listening { listening.fulfill() }
-            if events.secondTokenLoaded { tokenBLoaded.fulfill() }
-            if events.firstTokenDelivered { tokenADelivered.fulfill() }
-            if events.secondTokenDelivered { tokenBDelivered.fulfill() }
-            if events.firstAuthFailed { authFailed.fulfill() }
-            if events.firstAuthOK { authOK.fulfill() }
+            eventQueue.async {
+                guard state.admitStdout(line) else { return }
+                let parsedPort: UInt16? = {
+                    guard let range = line.range(of: "listening on 127.0.0.1:") else { return nil }
+                    let portText = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    return UInt16(portText)
+                }()
+                // Only stdout status lines drive the GUI state machine.
+                let actions = auth.handleStdoutLine(line, hostInstanceID: proc.instanceID, now: GuiClock.now())
+                let events = state.noteStatus(HostStatusParser.parse(line), parsedPort: parsedPort)
+                apply(actions)
+                if events.listening { listening.fulfill() }
+                if events.secondTokenLoaded { tokenBLoaded.fulfill() }
+                if events.firstTokenDelivered { tokenADelivered.fulfill() }
+                if events.secondTokenDelivered { tokenBDelivered.fulfill() }
+                if events.firstAuthFailed { authFailed.fulfill() }
+                if events.firstAuthOK { authOK.fulfill() }
+            }
         }
         proc.onStderrLine = { line in
-            state.recordStderr(line)
+            eventQueue.async { state.recordStderr(line) }
         }
 
         try proc.start(executable: host, arguments: ["run", "--port", "0", "--no-input"], logURL: nil,
@@ -294,7 +302,12 @@ final class RealHostRedeliveryTests: XCTestCase {
                        onExit: { _ in
                            if state.claimExitFulfillment() { exited.fulfill() }
                        })
-        defer { proc.stop(timeout: 3) }
+        defer {
+            // Same barrier as the explicit teardown: wait for any event already being handled,
+            // flip tearingDown, then stop the Host. Safe to call twice (flag is idempotent).
+            eventQueue.sync { state.beginTearDown() }
+            proc.stop(timeout: 3)
+        }
 
         let startActions = auth.hostStarted(generation: attemptA.generation,
                                             hostInstanceID: proc.instanceID, now: GuiClock.now())
@@ -330,14 +343,20 @@ final class RealHostRedeliveryTests: XCTestCase {
         XCTAssertNotEqual(auth.currentState, .sessionOnline)
         XCTAssertFalse(auth.currentState.isRunning)
 
-        state.beginTearDown()
+        // Serial barrier on eventQueue: anything already queued finishes first; from this point
+        // on, late stdout lines only get recorded and never run auth or HostProcess writes.
+        eventQueue.sync { state.beginTearDown() }
         proc.stop(timeout: 3)
         wait(for: [exited], timeout: 10)
+        // Drain events enqueued by the Host's final output/exit so the snapshot is stable.
+        eventQueue.sync {}
 
         let final = state.snapshot()
         let out = final.stdoutLines
         let err = final.stderrLines
 
+        XCTAssertTrue(final.unknownActions.isEmpty,
+                      "unexpected HostProcess actions: \(final.unknownActions)")
         XCTAssertEqual(final.writeFailures, 0, "stdin writes failed: \(final.unknownActions)")
         XCTAssertEqual(final.tokenLoadedCount, 2, "Token A and Token B must each produce TOKEN_LOADED")
         XCTAssertEqual(final.tokenDeliveredCount, 2, "both DELIVERED control lines must be observed")
