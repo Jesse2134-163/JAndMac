@@ -130,13 +130,41 @@ u8  token[32]      Token 原始字节（不得为可打印日志而编码进协�
 - 载荷长度：method=1 时精确为 `1 + 2 + 32 = 35` 字节。
 - 规则：
   1. Android 建立 TCP 连接后**必须首先发送 `AUTH`**，之后才允许发送任何其他消息。
-  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。
-  3. Host 使用常数时间比较校验 token；`AUTH` 成功前**不得**创建/修改虚拟显示器、启动采集或编码、接受 `TOUCH`/`RESIZE`/`HELLO` 等任何有副作用的操作。
-  4. 认证失败：Host 发送 `ERROR(0x0002 AUTH_FAILED)` 并关闭连接；累计失败达到 **3 次**（同一 token 生命周期内）时，Host 立即作废该 token，需由 GUI 重新下发新 token 才能再次连接。
-  5. Token 为每次会话（GUI 一次“开始投屏”到停止/清理之间）随机生成的 32 字节（256 bit）凭据；**与当前 TCP 连接绑定**；连接断开、Host 停止或会话结束时立即失效；重连必须使用 GUI 重新下发的新 token。Android 不得复用已失效 token，未取得新 token 前只显示 `Reconnecting`/`Error` 状态。
-  6. Token 不得写入普通日志、错误消息（`ERROR` 的文本不得回显 token）、`ps` 可见的普通命令行参数或持久化配置。
-- Token 的安全传递方式与引导流程见 `docs/ARCHITECTURE.md` §6.3；此处只规定线上格式。
+  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。认证阶段使用 5 秒 AUTH 超时；认证成功后的连接读超时沿用 §6.3 的 3 秒。**认证超时/认证完成前连接关闭是否计入 Token 失败次数，现有文档未定义，列为 M5-007 待实现设计决策；不得因超时直接绕过 3 次失败限制。**
+  3. Host 使用常数时间比较校验 token；`AUTH` 成功前**不得**创建/修改虚拟显示器、启动采集或编码、接受 `TOUCH`/`RESIZE`/`HELLO` 等任何有副作用的操作。**认证失败不得触发旧协议降级或任何绕过认证的路径。**
+  4. **失败计数：** 每个 Token 最多允许 **3 次认证尝试**（至多 3 次认证失败）。Host 对已处于 `Delivered`/`Authenticating` 的 Token 比较一个格式合法的 `AUTH`（`method=1`、`tokenLength=32`）且 token 不匹配时，计 1 次认证失败。认证失败后 Host 发送 `ERROR(0x0002 AUTH_FAILED)` 并关闭**当前 TCP 连接**，但**不立即使 Token 失效**；失败次数由 Host 在内存中跨 TCP 连接累计，重新连接不会清零。第 **3 次**认证失败后 Token **立即作废（Invalidated）**，后续即使发送正确 Token 也以 `AUTH_FAILED` 拒绝（不再计入失败次数，状态保持 `Invalidated`），必须由 GUI 生成新 Token。畸形 `AUTH` 按协议错误（`MALFORMED_MESSAGE`）拒绝，不计入失败次数。
+  5. **并发认证：** 同一个 Token 同一时间只允许一个尚未完成认证的 TCP 连接。已有连接处于 `Authenticating` 时，Host 必须拒绝其他并发认证连接（可直接拒绝认证期间到达的新连接，无需等待其发送 `AUTH`）：发送 `ERROR(0x0004 AUTH_IN_PROGRESS)` 并关闭，**不计入该 Token 的失败次数**，不改变 Token 状态，也不影响正在进行的那次认证。并发拒绝不得被用来绕过 3 次失败限制（被拒绝的连接不获得认证尝试）。Token 已 `Authenticated` 后，其他连接不得再次使用该 Token：以 `AUTH_FAILED` 拒绝并关闭，不改变 Token 状态。
+  6. **认证成功与消费：** `AUTH` 校验成功后 Token 立即标记为已消费（`Authenticated`）并绑定到该成功的 TCP 连接；其他 TCP 连接不得再次使用同一 Token（以 `AUTH_FAILED` 拒绝并关闭该连接，不改变 Token 状态，也不影响已绑定连接）。认证成功后的连接正常断开、Host 停止、GUI 停止或会话结束时，Token 立即失效（`Invalidated`），后续重连必须由 GUI 生成并安全下发新 Token。**认证失败导致 TCP 关闭与认证成功后的连接断开是两种情况：前者在未达到 3 次前不使 Token 失效，后者立即使已消费的 Token 失效。**
+  7. **生成与交付：** Token 为 GUI 生成的 32 字节（256 bit）随机凭据，采用 CSPRNG；这里“会话”指单个 Token 从生成到失效的生命周期，GUI 一次投屏会话中的每次（重）连接都必须生成新 Token，同一时刻至多一个有效 Token；GUI 生成新 Token 时旧 Token 立即失效。仅当 Host 已载入 Token 且 Android 已明确确认读取/取得该 Token 后才进入 `Delivered`；`adb push` 成功不等于 Android 已读取。Android 在确认取得 Token 前不得发起认证连接。
+  8. **Android 断线重连：** Android 检测到已建立的 TCP 连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 状态等待 GUI 下发新 Token。GUI 生成新的随机 Token 并按安全方式交付，收到 Android 明确的读取确认后才允许 Android 发起新的 TCP 连接；新连接必须重新执行 `AUTH`。交付或重新连接超时后 Android 进入 `Error` 并显示明确错误；具体超时阈值和读取确认机制尚未实现/定义，列为 M5-007 待实现设计决策。等待新 Token 期间不得发起 TCP 连接；持有新 Token 后可使用现有 1 秒重连节奏发起新的认证连接。不得复用已经消费或失效的 Token。
+  9. **Token 有效期：** 除 5 秒 `AUTH` 超时、最多 3 次失败、认证成功后断开/停止/会话结束导致的失效，以及 GUI 生成新 Token 替换旧 Token 外，当前文档**未定义**独立的 Token 绝对有效期（TTL）；是否增加以及超时阈值由 M5-007 待实现设计决策，不在本规范中擅自设定。
+  10. Token 不得写入普通日志、错误消息（`ERROR` 的文本不得回显 token）、`ps` 可见的普通命令行参数、不受限制的环境变量或持久化配置。
+- Token 的安全传递方式、读取确认与引导流程见 `docs/ARCHITECTURE.md` §6.3；此处只规定线上格式与生命周期规则。
 - 不要求 `AUTH` 的独立成功 ACK：认证成功后 Android 直接发送 `HELLO`；Host 若拒绝则发 `ERROR` 并关闭。
+
+#### 5.2.1 Token 状态及其转换（【V1 目标】）
+
+| 状态 | 含义 | 允许的转换 |
+|---|---|---|
+| `Created` | GUI 已在内存中生成 32 字节随机 Token，尚未完成交付 | 安全交付并经 Host/Android 确认 → `Delivered`；生成新 Token 或会话终止 → `Invalidated` |
+| `Delivered` | Host 已载入且 Android 已明确确认读取/取得 Token，可供唯一认证连接使用 | 分配唯一认证连接 → `Authenticating`；被新 Token 替换/会话终止/Host 停止 → `Invalidated` |
+| `Authenticating` | 该 Token 正被唯一一个 TCP 连接用于认证（≤ 5 秒） | 校验成功 → `Authenticated`；失败且累计失败 < 3 → `Delivered`（保留失败计数、关闭该 TCP）；第 3 次失败 → `Invalidated`；超时/未完成认证即断开 → `Delivered`（失败计数处理待 M5-007 决策）；被新 Token 替换/会话终止 → `Invalidated` |
+| `Authenticated` | Token 已消费并绑定到认证成功的 TCP 连接，不可被其他连接复用 | 连接断开/Host 停止/GUI 停止/会话结束/GUI 生成新 Token → `Invalidated` |
+| `Invalidated` | Token 已失效（终态），任何 `AUTH` 均以 `AUTH_FAILED` 拒绝 | 无（只能由 GUI 生成新 Token） |
+
+```text
+Created ──交付并确认──> Delivered ──唯一认证连接──> Authenticating
+                           ▲                          │  ├─成功→ Authenticated ──断开/停止/结束──> Invalidated
+                           │                          │  ├─失败且计数<3（关闭TCP，保留计数）───────┘
+                           └──────────────────────────┘  └─第3次失败──────────────────────────────> Invalidated
+Delivered / Authenticating ──超时或认证完成前断开──> Delivered（失败计数处理待 M5-007；实际通常由新 Token 替换）
+Delivered / Authenticating / Created ──GUI 生成新 Token / 会话终止 / Host 停止──> Invalidated
+Authenticated ──连接断开 / Host 停止 / GUI 停止 / 会话结束 / GUI 生成新 Token──> Invalidated
+并发连接 ──拒绝（ERROR AUTH_IN_PROGRESS + 关闭）──> Token 状态与失败计数不变
+```
+
+- 状态与失败计数仅保存在 GUI/Host 内存中，不持久化；`Invalidated` 后记录可丢弃。
+- Token 有效期（绝对 TTL）、交付/重连超时阈值，以及认证超时是否计入失败次数，均属于 M5-007 待实现设计决策；在决定前不得以未经评审的额外机制替代上述规则。
 
 ### 5.3 `CONFIG`（`0x81`，H→A）【已实现：v1/v2/v3；V1 正式基线：v3】
 
@@ -240,8 +268,9 @@ u8  message...     UTF-8 诊断文本（可为空）；不得包含 token 或敏
 | 错误码 | 名称 | 方向 | 触发场景 |
 |---|---|---|---|
 | `0x0001` | `AUTH_REQUIRED` | H→A | 认证成功前收到 `AUTH` 以外的消息 |
-| `0x0002` | `AUTH_FAILED` | H→A | Token 不匹配/已失效 |
+| `0x0002` | `AUTH_FAILED` | H→A | Token 不匹配、已作废（`Invalidated`）或已被消费后再次尝试使用 |
 | `0x0003` | `AUTH_TIMEOUT` | H→A | 连接后 5 秒内未完成认证 |
+| `0x0004` | `AUTH_IN_PROGRESS` | H→A | 同一 Token 已有未完成认证的连接，拒绝并发认证（不计入失败次数） |
 | `0x0010` | `UNSUPPORTED_VERSION` | H→A | `HELLO.version` 不受支持 |
 | `0x0011` | `MALFORMED_MESSAGE` | 双向 | 长度、字段范围、尾随字节、未知类型等不合法 |
 | `0x0012` | `UNEXPECTED_MESSAGE` | H→A | 消息顺序/状态不允许（如未认证的 `TOUCH`） |
@@ -264,12 +293,14 @@ u8  message...     UTF-8 诊断文本（可为空）；不得包含 token 或敏
 ### 6.1 V1 目标顺序（含安全握手）
 
 ```text
-[GUI] 选择设备 → 生成每会话随机 token → 安全下发给 Host 与 Android
+[GUI] 选择设备 → 生成每会话随机 token → 安全下发给 Host 与 Android（Android 确认取得后为 Delivered）
 Android                      TCP 连接                      Host
    │─────────────────────────── connect ─────────────────────>│
    │  (5 s 内) AUTH(0x06)                                      │
    │──────────────────────────────────────────────────────────>│  校验 token（常数时间）
-   │                                                           │  成功：标记连接已认证；失败：ERROR + 关闭
+   │                                                           │  成功：Token 消费（Authenticated）并绑定连接
+   │                                                           │  失败：ERROR(AUTH_FAILED) + 关闭当前连接；
+   │                                                           │        <3 次保留 Token 与累计失败次数，第 3 次作废
    │  HELLO(0x01, version=3)                                   │
    │──────────────────────────────────────────────────────────>│  严格校验；创建/复用虚拟显示器
    │                                                           │  启动采集 + 编码器（HEVC 优先）
@@ -287,7 +318,7 @@ Android                      TCP 连接                      Host
    │  ERROR(0x07)（解码 configure/运行失败时）                 │
    │──────────────────────────────────────────────────────────>│
    │                        BYE(0x86) / ERROR                  │
-   │<──────────────────────────────────────────────────────────│  关闭连接、停流、清理会话 token
+   │<──────────────────────────────────────────────────────────│  关闭连接、停流、清理；已认证 Token 失效（Invalidated）
 ```
 
 ### 6.2 状态与允许消息矩阵（【V1 目标】）
@@ -298,7 +329,7 @@ Android                      TCP 连接                      Host
 | 已认证、未 `HELLO` | `HELLO`、`PING` | 重复 `AUTH` → 拒绝；`TOUCH`/`RESIZE`/`KEYFRAME_REQUEST` → `ERROR(UNEXPECTED_MESSAGE)` |
 | 已 `HELLO`、流未启动（建屏中） | `PING`、`RESIZE` | `TOUCH` 在显示器尚不可用时忽略或拒绝（V1 目标：拒绝并报告）；收到 Host `CONFIG` 后进入流状态 |
 | 流已启动（收到 `CONFIG`） | `PING`、`RESIZE`、`TOUCH`、`KEYFRAME_REQUEST`、`ERROR` | 任意新 `HELLO` 视为协议错误 |
-| 关闭中 / 已关闭 | 不再处理；丢弃/关闭 | 清理资源、令牌与回调 |
+| 关闭中 / 已关闭 | 不再处理；丢弃/关闭 | 清理连接资源与回调；Token 是否失效按 §5.2（认证失败后关闭当前连接在累计 < 3 次时不作废 Token；认证成功后断开/停止/结束才立即失效） |
 
 - 当前实现（`35ae202`）：无认证状态；`Session.received` 在 `HELLO` 前即可接受 `TOUCH`/`RESIZE`；除全局 16 MiB 外无逐消息校验。以上矩阵为 V1 实现目标。
 
@@ -306,8 +337,8 @@ Android                      TCP 连接                      Host
 
 - Host 接收超时：**3 秒**（`SO_RCVTIMEO`）；超时视为链路失效并断开（保留现有实现）。
 - Android 读取超时：**收到 `CONFIG` 前 30 秒**（容忍建屏等待），**收到 `CONFIG` 后收紧到 3 秒**（保留现有实现）。
-- Android 重连间隔 1 秒（保留现有实现；接入 V1 认证后仅在持有有效新 token 时重试，见 §5.2）。
-- Host 断开后保留虚拟显示器 **10 秒** 宽限（`reconnectGraceSeconds`），期间 Android 可重连；宽限到期销毁显示（保留现有实现）。
+- Android 重连间隔 1 秒（保留现有实现；接入 V1 认证后，Android 断线或认证失败后停止使用旧 Token，进入 `Reconnecting` 等待 GUI 下发并经读取确认的新 Token 后才重试，见 §5.2）。
+- Host 断开后保留虚拟显示器 **10 秒** 宽限（`reconnectGraceSeconds`）；已认证连接断开使旧 Token 失效，Android 须等待 GUI 重新下发并确认取得新 Token 后才能重连，宽限期内未完成新 Token 交付与认证则到期销毁显示；重连后按既有 `ensureOnline` 处理（保留现有实现与宽限，接入 AUTH 后按 §5.2 协调）。
 - `AUTH` 超时：连接接受后 5 秒（V1 新增目标）。
 
 ---
@@ -377,7 +408,7 @@ V1 必须对每条入站消息实施以下校验；任一项不满足即视为�
 
 | 项目 | 当前实现 | V1 目标（本规范） | 处理任务（计划） |
 |---|---|---|---|
-| `AUTH` | 未实现；任何连接直接进入 `HELLO` | 必须，认证前无副作用（§5.2、§6.1） | M5-007 |
+| `AUTH` | 未实现；任何连接直接进入 `HELLO` | 必须，认证前无副作用；Token 生命周期、跨 TCP 失败计数、成功消费、并发拒绝与断线重连规则见 §5.2 / §5.2.1 | M5-007 |
 | `ERROR` | 未实现；失败靠断开/日志表达 | 必须，最小错误码表（§5.11） | M5-007 |
 | 严格校验 | 仅全局 16 MiB 与若干最小长度；多余字节忽略；无范围/顺序校验 | §7 全量校验 + 测试向量 | M5-007 |
 | CONFIG 布局协商 | Android 用本地 `VERSION=3` 判断；旧 Host 不兼容 | §3.1：按协商版本/布局；不支持明确拒绝 | M5-007 |

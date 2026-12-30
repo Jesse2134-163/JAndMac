@@ -166,12 +166,15 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 | O2 | 未认证连接发 `TOUCH` | `03 00 00 00 07 00 00 01 80 00 40 00` | `ERROR(AUTH_REQUIRED)` 并断开；不得注入鼠标 |
 | O3 | `AUTH` 后未发 `HELLO` 直接发 `RESIZE`/`TOUCH` | `02 ...` / `03 ...` | 拒绝（`UNEXPECTED_MESSAGE 0x0012`）并清理 |
 | O4 | 流未建立（未收到 `CONFIG`）即发 `TOUCH` | `03 ...` | V1 拒绝并报错（不得注入） |
-| O5 | 连接后 5 秒内未完成 `AUTH` | （无消息） | `ERROR(AUTH_TIMEOUT 0x0003)` 并断开 |
-| O6 | 同一 token 连续 3 次错误 `AUTH` | 错误 token 的 `AUTH` ×3 | 前 2 次 `ERROR(AUTH_FAILED)` + 断开；第 3 次后 token 作废，后续即使正确 token 也拒绝，需 GUI 重新下发 |
-| O7 | 断开后重连复用旧 token | 旧 token 的 `AUTH` | `ERROR(AUTH_FAILED)`/连接关闭；不得用旧 token 建立会话（需新 token） |
+| O5 | 连接后 5 秒内未完成 `AUTH` | （无消息） | `ERROR(AUTH_TIMEOUT 0x0003)` 并断开；是否计入 Token 失败次数待 M5-007 设计决策，且不得绕过 3 次失败限制 |
+| O6 | 同一 Token 在 3 个先后 TCP 连接上提交错误 `AUTH`（失败次数跨 TCP 连接累计） | 错误 token 的 `AUTH`（每次失败后 Host 关闭当前 TCP，客户端重新连接再试）×3 | 前 2 次各返回 `ERROR(AUTH_FAILED 0x0002)` 并只关闭当前连接，Token 保持 `Delivered`、失败次数保留并累计（重新连接不清零）；第 3 次返回 `ERROR(AUTH_FAILED)` + 关闭，Token 立即作废（`Invalidated`），后续即使正确 token 也拒绝，需 GUI 重新下发 |
+| O7 | 认证成功后连接断开，重连复用已消费的旧 Token | 旧 token 的 `AUTH`（认证已成功过，断线后重连） | 认证成功后的断开使旧 Token 立即失效；重连提交旧 token 返回 `ERROR(AUTH_FAILED)` 并关闭，不得用旧 token 建立会话，需 GUI 新 Token 并重新 `AUTH` |
 | O8 | 重复 `HELLO`（流已建立后） | `01 ...` | `ERROR(UNEXPECTED_MESSAGE)` 并断开/清理（不重复建屏） |
+| O9 | 同一 Token 失败 2 次后（未作废），在新连接提交正确 Token | 错误 `AUTH` ×2（2 个连接，分别失败关闭）→ 新连接正确 `AUTH` | 第 3 次尝试提交正确 Token：认证成功，Token 消费（`Authenticated`）并可继续 `HELLO`；若第 3 次尝试提交错误 Token 则累计第 3 次失败，Token 作废（`Invalidated`） |
+| O10 | 并发认证：连接 A 处于 `Authenticating`（已连接、尚未完成认证）时连接 B 尝试使用同一 Token | 连接 A 保持未完成 `AUTH`；连接 B 连接（或发送相同 Token 的 `AUTH`） | Host 拒绝并发连接 B：`ERROR(AUTH_IN_PROGRESS 0x0004)` 并关闭 B；不计入该 Token 失败次数，不改变 Token 状态，不影响连接 A 继续认证成功；不能通过并发连接获得额外尝试次数 |
+| O11 | 认证成功后（`Authenticated`，连接仍存活），另一连接复用同一 Token | 新连接发送同一 Token 的 `AUTH` | 拒绝并关闭：`ERROR(AUTH_FAILED 0x0002)`（已消费 Token 不可复用）；原连接不受影响，Token 仍绑定原连接 |
 
-> O1–O8 依赖 M5-007 实现；当前 `35ae202` 尚无认证状态，上述顺序校验不成立，属已知缺口。
+> O1–O11 依赖 M5-007 实现；当前 `35ae202` 尚无认证状态，上述顺序校验不成立，属已知缺口。Token 状态与生命周期规则见 `docs/PROTOCOL.md` §5.2、§5.2.1。
 
 ---
 
@@ -192,6 +195,6 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 ## 4. 自动化测试落地要求（M5-007 任务）
 
 - 协议编解码函数应可在不启动网络/显示器的情况下进行单元测试（Swift + Kotlin 两端各自实现基于上述向量的编解码/校验测试）。
-- 至少覆盖：每条合法消息 round-trip；N1–N24；O1–O8；第 3 节分帧边界（可用内存管道/ByteArrayInputStream/流式测试）；`Length` 上限边界；错误码/`ERROR` 文本长度上限。
-- 测试必须断言：非法消息不触发虚拟显示器创建、不触发 `InputInjector`、不触发编码器/解码器；认证失败不泄露 token；日志不含 token（可用日志捕获或代码审查确认）。
+- 至少覆盖：每条合法消息 round-trip；N1–N24；O1–O11；第 3 节分帧边界（可用内存管道/ByteArrayInputStream/流式测试）；`Length` 上限边界；错误码/`ERROR` 文本长度上限。
+- 测试必须断言：非法消息不触发虚拟显示器创建、不触发 `InputInjector`、不触发编码器/解码器；认证失败不泄露 token；日志不含 token（可用日志捕获或代码审查确认）；认证失败关闭当前 TCP 但累计 < 3 次时不使 Token 失效；第 3 次失败作废；认证成功后 Token 不可复用；并发认证被拒绝且不增加失败计数。
 - 首次实现后，应把本文件各向量的“当前状态”从【V1 目标】更新为【已实现】并记录实际测试结果。

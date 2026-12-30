@@ -137,7 +137,7 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 - `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。最小模型；codec 由当前生效的 `CONFIG` 决定，无通用 ACK；但 Android 解码器 `configure()` 失败必须通过 `ERROR` 反馈 Host（V1 目标）。
 - `CURSOR 0x87`（Mac → 手机，仅 `HELLO.version >= 2` 且客户端 `capabilities bit0` 开启）：`u8 visible, u8 shape, u16 x, u16 y`。坐标按虚拟显示器边界归一化为 `0..65535`；`shape=0` 深色箭头（浅色内容用），`shape=1` 浅色箭头（深色内容用）。
 - **V1 目标（尚未实现，计划 M5-007～M5-009）**：
-  - `AUTH 0x06`（手机 → Mac）：每会话随机 32 字节 Token 认证；认证成功前禁止创建/修改虚拟显示器、启动采集/编码或接受输入；5 s 超时、失败次数上限、断开/停止即失效、Token 不写入日志/普通命令行参数。安全下发流程见 `docs/ARCHITECTURE.md` §6.3。
+  - `AUTH 0x06`（手机 → Mac）：每会话随机 32 字节 Token 认证；认证成功前禁止创建/修改虚拟显示器、启动采集/编码或接受输入；5 s 超时；每个 Token 最多 3 次认证尝试，认证失败只关闭当前 TCP 连接、Token 不立即失效，失败次数跨 TCP 连接累计，第 3 次失败立即作废并需 GUI 生成新 Token；认证成功后 Token 立即消费并绑定连接，此后断开/停止/会话结束才立即失效；并发认证以 `AUTH_IN_PROGRESS` 拒绝且不计失败次数；Android 断线或认证失败后等待 GUI 下发并确认取得新 Token 再重连；Token 不写入日志/普通命令行参数/不受限制的环境变量。安全下发与确认流程见 `docs/ARCHITECTURE.md` §6.3、生命周期见 `docs/PROTOCOL.md` §5.2。`adb push` 成功不等于 Android 已取得 Token，需明确的读取/取得确认。
   - `ERROR`（手机 → Mac `0x07` / Mac → 手机 `0x83`）：最小错误反馈，错误码见 `docs/PROTOCOL.md` §5.11；解码 configure/运行失败、编码/采集/显示器失败等必须反馈，禁止静默黑屏。
   - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。当前 `35ae202` 仅做全局 16 MiB 与少量最小长度检查。
 - `STYLUS` 延后 V2/M7；`QUALITY` 延后 V1.5/M6，V1 不分配其类型值。

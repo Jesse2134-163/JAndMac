@@ -486,7 +486,7 @@ Android:
 
 The GUI (not the Host protocol layer) orchestrates `adb devices`, `adb install`, `adb reverse`, and Activity launch, and must verify that the selected device is in the authorized (`device`) state before starting a session.
 
-**Application-level session authentication (V1 requirement):** ADB authorization alone is not identity authentication for the TCP connection, because any process on the Mac or any network-capable app on the phone can reach the forwarded loopback port. V1 requires a per-session random token + `AUTH` message, bound to the current TCP connection, verified before any display/capture/encoding/input side effect. Failed authentication is rejected and cleaned up; tokens are invalid after disconnect, Host stop, or session end; tokens must not appear in ordinary logs or command-line arguments. See `docs/PROTOCOL.md` §5.2 and `docs/ARCHITECTURE.md` §6.
+**Application-level session authentication (V1 requirement):** ADB authorization alone is not identity authentication for the TCP connection, because any process on the Mac or any network-capable app on the phone can reach the forwarded loopback port. V1 requires a per-session random token + `AUTH` message, verified before any display/capture/encoding/input side effect. Token lifecycle follows `docs/PROTOCOL.md` §5.2/§5.2.1: each token allows at most 3 authentication attempts; a failed attempt closes the current TCP connection but does not immediately invalidate the token, and failures accumulate across TCP connections; the 3rd failure invalidates it immediately and requires a new GUI-generated token; successful authentication consumes the token and binds it to that connection, and disconnect after success, Host stop, GUI stop, or session end invalidates it. At most one unauthenticated/in-progress authentication connection may use a token at a time; concurrent attempts are rejected (`AUTH_IN_PROGRESS`) without counting toward the failure limit. Failed authentication never downgrades to legacy protocol or bypasses authentication. Tokens must not appear in ordinary logs, error text, plain command-line arguments, unrestricted environment variables, or persistent configuration. On disconnect or authentication failure, Android stops using the old token, enters `Reconnecting`, and waits for a newly delivered token; delivery requires an explicit read/acquire confirmation from Android (`adb push` success alone is not confirmation) before a new authenticated connection is allowed, and delivery/reconnect timeout leads to `Error` with a visible error. See `docs/PROTOCOL.md` §5.2 and `docs/ARCHITECTURE.md` §6.
 
 **Message validation (V1 requirement):** all incoming messages must pass strict length, type, field-range, trailing-byte, and order validation; malformed messages are rejected and the connection cleaned up (`docs/PROTOCOL.md` §7).
 
@@ -598,9 +598,9 @@ Android decoder `configure()` failure must be reported to the Host via `ERROR` (
 V1 target sequence (current `35ae202` lacks steps 2 and 6; they are V1 requirements in M5-007):
 
 1. GUI detects an authorized Android device and prepares the session.
-2. GUI generates a fresh random per-session token and delivers it to Host and Android through a safe bootstrap channel (never plain argv/logs; see `docs/ARCHITECTURE.md` §6.3).
+2. GUI generates a fresh random per-session token and delivers it to Host and Android through a safe bootstrap channel (never plain argv/logs; see `docs/ARCHITECTURE.md` §6.3). The token enters `Delivered` only after Host has loaded it and Android has explicitly confirmed reading/acquiring it (`adb push` success alone does not count); Android must not start an authenticated connection before that confirmation.
 3. Establish USB transport (`adb reverse`) and TCP connection (`127.0.0.1:27183`).
-4. **AUTH** must complete within 5 seconds; no display/capture/encoding/input side effects are allowed before authentication succeeds. Failed authentication is rejected and cleaned up.
+4. **AUTH** must complete within 5 seconds; no display/capture/encoding/input side effects are allowed before authentication succeeds. A failed `AUTH` sends `ERROR(AUTH_FAILED)` and closes the current TCP connection without immediately invalidating the token; failures accumulate across TCP connections, and the 3rd failure invalidates the token and requires a new GUI-generated token. Concurrent authentication attempts for the same token are rejected (`AUTH_IN_PROGRESS`) without counting toward the failure limit. Only one uncompleted authentication connection per token is allowed. On success the token is consumed and bound to that connection; connect-failure vs authenticated-disconnect semantics follow `docs/PROTOCOL.md` §5.2.
 5. Exchange `HELLO` (version 3) and negotiate/validate codec and basic device capabilities.
 6. Create virtual display.
 7. Start screen capture.
@@ -608,8 +608,8 @@ V1 target sequence (current `35ae202` lacks steps 2 and 6; they are V1 requireme
 9. Send `CONFIG` (v3 layout) and begin streaming `FRAME` messages.
 10. Process `TOUCH`, `RESIZE`, `KEYFRAME_REQUEST`, `PING`; send `CURSOR` when capability enabled.
 11. Handle `ERROR` feedback (decoder/encoder/capture/display), recover with at most one bounded retry for transient failures, and otherwise terminate with an explicit visible error.
-12. Recover from temporary failures; on disconnect, stop the stream, keep the virtual display for the 10-second reconnect grace period (existing behavior), and clean up on expiry/shutdown; reconnect requires a freshly provisioned token.
-13. Release all resources (sockets, capture stream, encoder, decoder, virtual display, tokens/callbacks) on disconnect/session end.
+12. Recover from temporary failures; on disconnect, stop the stream, keep the virtual display for the 10-second reconnect grace period (existing behavior), and clean up on expiry/shutdown. After an authenticated disconnect or authentication failure, Android stops using the old token, enters `Reconnecting`, and waits for a fresh GUI-generated token; Android may start a new connection only after confirming it has acquired the new token, and the new connection must perform `AUTH` again. Delivery or reconnect timeout leads to `Error` with a visible error. Reused consumed/invalidated tokens are never accepted; the old token is invalidated when a new token is generated.
+13. Release all resources (sockets, capture stream, encoder, decoder, virtual display, tokens/callbacks) on disconnect/session end, while preserving the failure-count/token distinction described in step 4 (failed auth below 3 attempts closes only that TCP connection and keeps the token with its cumulative failure count).
 
 ---
 
@@ -696,7 +696,7 @@ Must handle:
 - No external display-content upload.
 - No default screen recording.
 - No unnecessary telemetry.
-- USB V1: per-session random token + `AUTH` before any session side effect; tokens are never written to ordinary logs, error messages, plain command-line arguments, or persistent configuration, and are invalidated on disconnect/Host stop/session end.
+- USB V1: per-session random token + `AUTH` before any session side effect; tokens are never written to ordinary logs, error messages, plain command-line arguments, unrestricted environment variables, or persistent configuration. Each token allows at most 3 authentication attempts; failures accumulate across TCP connections and a failed attempt closes only the current TCP connection without immediately invalidating the token; the 3rd failure invalidates it. Successful authentication consumes the token and binds it to the connection; disconnect after success, Host stop, GUI stop, or session end invalidates it. Android waits for a newly delivered, confirmed token before reconnecting. See `docs/PROTOCOL.md` §5.2.
 - Authenticated and encrypted Wi-Fi connections (V1.5/M6; USB token auth is not a Wi-Fi security mechanism).
 
 ---

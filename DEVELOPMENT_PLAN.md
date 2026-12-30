@@ -798,7 +798,7 @@ Test:
 - Virtual display failure.
 - ScreenCaptureKit stop/error.
 - Slow/stalled writer client (bounded control queue, cleanup not blocked).
-- Authentication failure/timeout/disconnect/reconnect with fresh token (after M5-007).
+- Authentication failure/timeout/disconnect/reconnect with fresh token and read confirmation (after M5-007; token lifecycle per `docs/PROTOCOL.md` §5.2).
 
 Acceptance:
 
@@ -916,8 +916,8 @@ Priority: High — recommended next implementation task (requires separate user 
 
 Scope:
 
-- Implement per-session random token + `AUTH` (`docs/PROTOCOL.md` §5.2) with secure token bootstrap (GUI→Host via inherited pipe/restricted IPC; GUI→Android via app-private channel such as app-specific external files; never argv/logs; see `docs/ARCHITECTURE.md` §6.3).
-- Enforce authentication before any display/capture/encoding/input side effect; 5-second timeout; 3-failure limit; constant-time compare; token invalidation on disconnect/Host stop/session end; fresh token on reconnect.
+- Implement per-session random token + `AUTH` (`docs/PROTOCOL.md` §5.2) with secure token bootstrap (GUI→Host via inherited pipe/restricted IPC; GUI→Android via app-private channel such as app-specific external files; never argv/logs; see `docs/ARCHITECTURE.md` §6.3), including an explicit Android delivery/read confirmation before the token is treated as `Delivered` and before any authenticated connection is allowed.
+- Implement the token lifecycle in `docs/PROTOCOL.md` §5.2/§5.2.1: authentication before any display/capture/encoding/input side effect; 5-second timeout; at most 3 authentication attempts per token, failed attempts close only the current TCP connection while failures accumulate across TCP connections and the 3rd failure invalidates the token immediately; success consumes the token and binds it to the connection; disconnect after success/Host stop/GUI stop/session end invalidates it; reject concurrent attempts with `AUTH_IN_PROGRESS` without counting failures or bypassing the limit; constant-time compare; GUI generates a fresh token for every reconnect and Android waits for the confirmed new token before reconnecting.
 - Implement `ERROR` message (codes per `docs/PROTOCOL.md` §5.11) and Android feedback path hooks needed by M5-009.
 - Implement strict validation per `docs/PROTOCOL.md` §7 (length, type, range, trailing bytes, order/state matrix) on both ends.
 - Fix Android `CONFIG` layout handling: parse according to negotiated/layout rule, never local `VERSION` constant alone; reject unsupported versions/layouts explicitly; validate Host-side v1/v2 best-effort compatibility with test vectors or limit claims.
@@ -927,7 +927,7 @@ Scope:
 Acceptance:
 
 - Unauthenticated connection cannot create/modify a virtual display, start capture/encoding, or inject input.
-- Valid token authenticates and normal v3 session works; wrong/expired/reused token is rejected and cleaned up; token never appears in logs/argv.
+- Valid token authenticates and normal v3 session works; wrong token increments failure count and closes only the current TCP connection; after 2 failures the same token can still authenticate on a new connection if not replaced, while the 3rd failure invalidates it; consumed/invalidated/reused tokens are rejected; concurrent authentication attempts are rejected without counting as attempts or bypassing the limit; token never appears in logs/argv.
 - All protocol test vectors pass on Swift and Kotlin sides; invalid messages rejected with specified behavior.
 - No plaintext token in logs (verified by inspection/test).
 
@@ -941,7 +941,7 @@ Scope:
 - Connection/stream generation IDs so stale callbacks cannot stop/clean up a new connection.
 - Bounded retry (at most once) for transient capture/display/encoder failures; persistent failures → stop retry, send `ERROR`/`BYE` where possible, GUI error state.
 - Bounded/merged control-message queue (CURSOR/PONG coalescing; priority for ERROR/BYE/CONFIG; slow/stalled client cannot block cleanup indefinitely).
-- Preserve existing USB disconnect grace (10 s), Android 1 s reconnect, `ensureOnline`; coordinate reconnect with fresh token delivery.
+- Preserve existing USB disconnect grace (10 s), Android 1 s reconnect, `ensureOnline`; coordinate reconnect with fresh token delivery and Android's explicit read/acquire confirmation (Android stops using the old token after disconnect/auth failure, enters `Reconnecting`, and only connects after confirming the new token; delivery/reconnect timeout → `Error`; no reuse of consumed/invalidated tokens).
 - Android lifecycle: handle surface loss/background (pause or disconnect + state), reconfigure/request keyframe on resume; implement minimal connection status UI (Waiting/Connecting/Connected/Reconnecting/Error).
 - macOS sleep/wake: run M4-005 real-device test; based on results implement minimal recovery or explicit error/restart prompt.
 
