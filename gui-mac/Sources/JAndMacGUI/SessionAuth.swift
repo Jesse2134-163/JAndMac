@@ -173,6 +173,28 @@ enum AuthAction: Equatable {
     case stopHost
 }
 
+/// Describes a route-A recovery attempt created from an Android `retry-exhausted` notice: the
+/// existing Host process is kept and has received `INVALIDATE` + the new Token line, but the
+/// Android app has zeroized the old Token and stopped, so AppState must re-push the new Token
+/// file, relaunch the app and wait for a fresh ACK before any `DELIVERED` is sent. This is NOT a
+/// plain Host-stdin Token redelivery.
+struct AndroidRedeliveryRequest: Equatable {
+    let sessionID: String
+    let generation: Int
+    let hostInstanceID: UInt64
+}
+
+/// Explicit outcome of `handleRetryExhausted`. `recovery != nil` means the notice was accepted
+/// and a new attempt exists; `failureReason != nil` means the notice was accepted but the
+/// per-start redelivery budget was exhausted and the session failed; both nil means ignored.
+struct RetryExhaustedOutcome: Equatable {
+    let actions: [AuthAction]
+    let recovery: AndroidRedeliveryRequest?
+    let failureReason: String?
+
+    static let ignored = RetryExhaustedOutcome(actions: [], recovery: nil, failureReason: nil)
+}
+
 /// Pure GUI-side Token delivery / generation / state machine. All mutations are serialized by
 /// `lock`; callers pass explicit monotonic timestamps so tests can drive deadlines without sleeps.
 final class GuiAuthSession {
@@ -411,6 +433,57 @@ final class GuiAuthSession {
             return []
         default:
             return []
+        }
+    }
+
+    /// Consumes the Android `retry-exhausted` notice (AUTH_IN_PROGRESS retries exhausted) under
+    /// the state-machine lock. Accepted only when `sessionID`, `generation` and `hostInstanceID`
+    /// all belong to the current valid attempt and the attempt is waiting on Android/Host auth
+    /// (`.tokenDelivered` or `.authenticating`). Route A: the existing Host process is kept and
+    /// receives `INVALIDATE` + a fresh Token line; a new 32-byte Token + 16-hex sessionID are
+    /// generated, generation is bumped (invalidating old attempt callbacks), the old Token is
+    /// zeroized, and the new attempt is bound to the same Host instance in `.deliveringToken`.
+    /// Shares the per-start `redeliveryUsed` budget with AUTH_FAILED/AUTH_TIMEOUT/
+    /// sessionDisconnected; when already used the session fails with the bounded cleanup actions.
+    /// `DELIVERED` is never emitted here: AppState must re-deliver the Token to Android and wait
+    /// for a new ACK first.
+    func handleRetryExhausted(sessionID: String, generation: Int, hostInstanceID: UInt64,
+                              now: Double) -> RetryExhaustedOutcome {
+        lock.lock(); defer { lock.unlock() }
+        guard let current = attempt, current.generation == generation,
+              self.generation == generation, current.sessionID == sessionID,
+              current.hostInstanceID == hostInstanceID else { return .ignored }
+        guard state == .tokenDelivered || state == .authenticating else { return .ignored }
+        if redeliveryUsed {
+            let reason = "手机端认证重试已耗尽，且重发次数已用尽"
+            return RetryExhaustedOutcome(actions: failLocked(reason: reason, now: now),
+                                         recovery: nil, failureReason: reason)
+        }
+        let hostID = hostInstanceID
+        redeliveryUsed = true
+        zeroAttemptLocked()
+        self.generation += 1
+        let newGeneration = self.generation
+        do {
+            let token = try SessionToken.csprng(count: 32)
+            let sid = try SessionToken.csprng(count: 8).hex
+            let newAttempt = TokenAttempt(generation: newGeneration, sessionID: sid,
+                                          token: token, hostInstanceID: hostID)
+            attempt = newAttempt
+            state = .deliveringToken
+            ttlDeadline = now + timeouts.tokenTTL
+            deliveryDeadline = now + timeouts.tokenDeliveryTimeout
+            androidAckDeadline = nil
+            sessionOnlineDeadline = nil
+            let recovery = AndroidRedeliveryRequest(sessionID: sid, generation: newGeneration,
+                                                    hostInstanceID: hostID)
+            return RetryExhaustedOutcome(
+                actions: [.writeControlLine("INVALIDATE"), .writeTokenLine(token.hex)],
+                recovery: recovery, failureReason: nil)
+        } catch {
+            let reason = "无法生成会话凭据"
+            return RetryExhaustedOutcome(actions: failLocked(reason: reason, now: now),
+                                         recovery: nil, failureReason: reason)
         }
     }
 
