@@ -103,7 +103,7 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 
 ## 3. 端到端数据流与控制流【现状】
 
-1. **启动编排（GUI）**：`AppState.start()` → 检查资源/权限 → 启动 `jandmac run` → `adb install -r -d` → `adb reverse tcp:27183 tcp:27183` → `am start` → 进入 `running`。
+1. **启动编排（GUI）**：`AppState.start()` → 检查资源/权限 → 启动 `jandmac run` → `adb install -r -d` → `adb reverse tcp:27183 tcp:27183` → `am start` → 进入 `running`。**【V1 目标修正】** 接入 AUTH 后，`am start` 后不得立即置 `.running`：Host stdout `AUTH_OK` 仅表示认证成功（`GuiAuthState.authenticated`），须等 Host `HELLO` 成功且 `startStream()` 完成后输出 `SESSION_ONLINE`，GUI 才设置 `phase = .running` 并应用显示器排列（见 §6.3、`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §3.2；当前 `35ae202` 行为保持不变）。
 2. **连接与握手**：Android 连接 `127.0.0.1:27183`，发送 `HELLO`（version=3、像素尺寸、DPI、maxFps、硬件解码 codecMask、capabilities）。Host `Session.hello()` 校验版本 → `ensureOnline`/创建或复用虚拟显示器 → `startStream()` 创建 `Encoder` 与 `FrameGate` → 启动 `Capturer`。
 3. **视频热路径**：
    - ScreenCaptureKit 输出 NV12 帧 → `FrameGate` 只允许一帧处于“编码 + 写 socket”，期间新帧只覆盖 pending。
@@ -174,7 +174,7 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 - 每次 GUI 投屏会话生成新的 32 字节（256 bit）随机 token（CSPRNG）；Token 生命周期状态（`Created / Delivered / Authenticating / Authenticated / Invalidated`）与转换以 `docs/PROTOCOL.md` §5.2、§5.2.1 为准。
 - 认证成功前 Host 不得调用任何会产生副作用的 `Session` 逻辑（建屏、采集、编码、输入）；**认证成功后** Token 才被消费（`Authenticated`）并绑定到该 TCP 连接，其他连接不可复用。
 - 5 秒认证超时；每个 Token 最多允许 3 次认证尝试，常数时间比较；**认证失败**时 Host 发送 `ERROR(AUTH_FAILED)` 并关闭当前 TCP 连接，但**不立即使 Token 失效**，失败次数由 Host 在内存中跨 TCP 连接累计（重连清零不允许），第 3 次失败立即作废（`Invalidated`），需 GUI 生成新 Token；**认证成功后的**连接断开、Host 停止、GUI 停止或会话结束立即使 Token 失效。畸形 `AUTH` 按协议错误拒绝、不计失败；M5-007A 决策（待人工审核）：认证超时/认证完成前断开均不计入失败次数，但 `failureCount` 单调不重置，且未消费 Token 绝对 TTL 30s；认证失败不得触发旧协议降级或绕过认证。
-- 同一个 Token 同一时间只允许一个未完成认证的连接；认证进行中到达的其他连接以 `ERROR(AUTH_IN_PROGRESS)` 拒绝并关闭，**不计入失败次数**，不改变 Token 状态；并发连接不能绕过 3 次失败限制。
+- 同一个 Token 同一时间只允许一个未完成认证的连接（唯一认证槽）；主连接认证进行中到达的其他连接以 `ERROR(AUTH_IN_PROGRESS)` 拒绝并关闭，**不计入失败次数**，不改变 Token 状态；主连接认证成功后所有后续连接一律以 `ERROR(AUTH_FAILED)` 拒绝（不再 `AUTH_IN_PROGRESS`）；主连接超时或认证完成前断开则释放认证槽、Token 退回 `Delivered`（失败计数不重置），后续连接才允许重新竞争。并发连接不能绕过 3 次失败限制。
 - Token 不进入普通日志、错误消息、`ps` 可见的普通命令行参数、不受限制的环境变量或持久化配置；Android 断线或认证失败后立即停止使用旧 Token，进入 `Reconnecting` 等待 GUI 生成并安全下发新 Token，确认取得后才能发起新的 `AUTH` 连接；交付或重连超时进入 `Error` 并显示明确错误。
 - USB token 认证只解决 V1 USB 回环控制面授权，不等于 Wi-Fi 安全；Wi-Fi（M6/V1.5）仍需独立的配对、密钥交换、加密与完整性保护。
 
@@ -182,7 +182,7 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 
 > 本小节是对“不得未经分析直接把 Token 暴露在普通命令行参数或日志中”的设计回应；具体实现方式可在 M5-007 中按同等或更强安全性调整，但不得降低要求。
 >
-> **M5-007A 设计冻结（待人工审核）：** 本小节引导流程已细化为可直接实现的方案，完整状态机、时序与测试矩阵见 [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)。要点：GUI→Host 使用继承 stdin 管道（首行 Token，后续 `DELIVERED`/`INVALIDATE` 控制行）；GUI→Android 使用 0600 临时文件 + `adb push` 到应用专属外部目录；Android 读删后写仅含非敏感 `sessionID` 的 ack 文件；GUI 轮询并校验 ack 后删除 ack、向 Host 发 `DELIVERED`；AUTH 超时与认证前断开不计失败次数但计数不重置，新增绝对 TTL 30s 与交付超时 10s；认证槽唯一，并发连接由 RejectOnly 返回 `ERROR(AUTH_IN_PROGRESS)`，已消费/失效 Token 由 RejectOnly 返回 `ERROR(AUTH_FAILED)`。
+> **M5-007A 设计冻结（待人工审核，含最终审核修订）：** 本小节引导流程已细化为可直接实现的方案，完整状态机、时序与测试矩阵见 [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)。要点：GUI→Host 使用继承 stdin 管道（首行 Token，后续 `DELIVERED`/`INVALIDATE` 控制行）；GUI→Android 使用 0600 临时文件 + `adb push` 到应用专属外部目录；Android 读删后写仅含非敏感 `sessionID` 的 ack 文件；GUI 轮询并校验 ack 后删除 ack、向 Host 发 `DELIVERED`；AUTH 超时与认证前断开不计失败次数但计数不重置，新增绝对 TTL 30s 与交付超时 10s；认证槽唯一，主连接认证中由 RejectOnly 返回 `ERROR(AUTH_IN_PROGRESS)`，主连接认证成功后所有后续连接一律 `ERROR(AUTH_FAILED)`，主连接超时/断开后释放槽重新竞争，已消费/失效 Token 由 RejectOnly 返回 `ERROR(AUTH_FAILED)`；`AUTH_OK` 与 `SESSION_ONLINE` 均为 Host stdout 内部状态行而非 TCP 网络消息，GUI 仅在 `SESSION_ONLINE` 后进入 `.running`。
 
 **威胁模型（V1 USB）：**
 
@@ -194,8 +194,8 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 1. **生成**：GUI 在每次“开始投屏”时生成 32 字节随机 token（`SecRandomCopyBytes` 等 CSPRNG），只在内存中保存。
 2. **GUI → Host**：Host 由 GUI 作为子进程启动。token 通过**继承管道（如 Host 标准输入首行）或等效的本地受限 IPC** 交给 Host；Host 读入内存后清零缓冲，**不通过**普通命令行参数（`--token` 禁止）或普通环境变量传递，避免出现在 `ps`/日志中。M5-007A 决策：GUI 使用继承 stdin 管道首行（后续 `DELIVERED`/`INVALIDATE` 控制行）；独立运行 `jandmac run` 调试时同样从 stdin 读取 Token，禁止 `--token` 与普通环境变量。
 3. **GUI → Android**：GUI 将 token 写入本地 `0600` 临时文件，通过 `adb push` 放入应用专属外部目录（如 `/sdcard/Android/data/dev.jandmac/files/.session-token`），随后删除本地临时文件；Android 启动读取后立即删除远端文件，仅保留在内存中。**不**使用 `am start --es token ...` 等把 token 放进命令行/Intent 文本的方式，不打印 token，不写 logcat。Android 11+ 对应用专属外部目录的访问限制阻止其他普通应用读取；实现任务需在目标设备上验证该目录可被 `adb push` 写入、应用可读取并删除以及备份/卸载清理行为。**`adb push` 成功不等于 Android 已读取并取得 Token**：必须有明确的交付/读取确认机制（M5-007A 决策：Android 读取并删除远端文件后写仅含非敏感 `sessionID` 的 ack 文件，GUI 经 `adb shell cat` 校验匹配后删除 ack 并向 Host stdin 发 `DELIVERED`，交付超时 10s；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §5）。Android 确认取得后，该 Token 才允许进入 `Delivered` 并可发起认证连接；确认前不得连接，GUI/Host 不得将其视为已交付。
-4. **认证**：Android 仅使用已确认取得（`Delivered`）且在 Host 已载入的 Token 发起 TCP 连接，连接后首先发送 `AUTH`（`docs/PROTOCOL.md` §5.2）；Host 比较通过后 Token 立即消费（`Authenticated`）并绑定该连接，之后才允许 `HELLO` 及后续流程。认证失败（`ERROR(AUTH_FAILED)` + 关闭当前连接）后 Token 在累计失败未达 3 次前保持有效但 Android 不得继续使用，失败次数由 Host 跨 TCP 连接累计；第 3 次失败 Token 作废。
-5. **失效与重连**：认证成功后的连接断开、Host 停止、GUI 停止、会话结束，或 GUI 生成新 Token 时，旧 Token 立即失效（`Invalidated`）。**认证失败关闭当前 TCP 连接与认证成功后的连接断开是两种情况**：前者在累计失败 < 3 次时不使 Token 失效，后者立即使 Token 失效。Android 检测到已建立的连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 等待 GUI 下发新 Token；GUI 检测到会话断开或认证失败后生成新的随机 Token（同时使旧 Token 失效）并按同一安全方式交付，Android 明确确认读取/取得新 Token 后才允许发起新的 TCP 连接，新连接必须重新执行 `AUTH`。Token 交付或重新连接超时后，Android 进入 `Error` 并显示明确错误（M5-007A 决策：交付超时 10s、未消费 Token TTL 30s、Android 等待新 Token 30s 后进入 `Error`，详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §3.4/§4）。现有 1 s 重连间隔、Host 10 s 虚拟屏宽限与 `ensureOnline` 保留：等待新 Token 期间 Android 不得发起 TCP 连接；持有已确认的新 Token 后可按 1 s 节奏重连；宽限期内未完成新 Token 交付与认证则按既有逻辑到期销毁虚拟显示器。该重连补发、交付确认与宽限期的配合需在 M5-007/M5-008 真机验证后确定最终实现，不得复用已消费或已失效的 Token。
+4. **认证与会话上线**：Android 仅使用已确认取得（`Delivered`）且在 Host 已载入的 Token 发起 TCP 连接，连接后首先发送 `AUTH`（`docs/PROTOCOL.md` §5.2）；Host 比较通过后 Token 立即消费（`Authenticated`）并绑定该连接，之后才允许 `HELLO` 及后续流程。**认证成功无网络 ACK**：Host 仅向 stdout 输出 token-free 内部状态行 `AUTH_OK`（GUI 进入 `GuiAuthState.authenticated`，`phase` 仍 `.starting`）；Android 直接发送 `HELLO`，Host 完成 `HELLO` 校验、虚拟显示器 `ensureOnline`/创建与 `startStream()` 后输出 `SESSION_ONLINE`，GUI 仅在收到该行且 `isCurrent(attempt)` 有效时才设置 `phase = .running` 并应用显示器排列（复用现有 `HostProcess.onLine` 与 `AppState.generation`，不引入新 IPC/框架）。认证失败（`ERROR(AUTH_FAILED)` + 关闭当前连接）后 Token 在累计失败未达 3 次前保持有效但 Android 不得继续使用，失败次数由 Host 跨 TCP 连接累计；第 3 次失败 Token 作废。
+5. **失效与重连**：认证成功后的连接断开、Host 停止、GUI 停止、会话结束，或 GUI 生成新 Token 时，旧 Token 立即失效（`Invalidated`）。**认证失败关闭当前 TCP 连接与认证成功后的连接断开是两种情况**：前者在累计失败 < 3 次时不使 Token 失效，后者立即使 Token 失效。Android 检测到已建立的连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 等待 GUI 下发新 Token；GUI 检测到会话断开或认证失败后生成新的随机 Token（同时使旧 Token 失效）并按同一安全方式交付，Android 明确确认读取/取得新 Token 后才允许发起新的 TCP 连接，新连接必须重新执行 `AUTH`。Token 交付或重新连接超时后，Android 进入 `Error` 并显示明确错误（M5-007A 决策：交付超时 10s、未消费 Token TTL 30s、Android 等待新 Token 30s 后进入 `Error`，详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §3.4/§4）。现有 1 s 重连间隔、Host 10 s 虚拟屏宽限与 `ensureOnline` 保留：等待新 Token 期间 Android 不得发起 TCP 连接；持有已确认的新 Token 后可按 1 s 节奏重连；宽限期内未完成新 Token 交付与认证则按既有逻辑到期销毁虚拟显示器。该重连补发、交付确认与宽限期的配合需在 M5-007/M5-008 真机验证后确定最终实现，不得复用已消费或已失效的 Token。**适用范围澄清（不修改现有 GUI 设备丢失检测行为）：** 物理 USB 拔插时 GUI `AppState.applyScan` 在 `activeSerial` 从 `adb devices` 消失后 `1.5s×2≈3s` 即 `stop()`、销毁虚拟显示器并结束会话，Host 10s 宽限不会生效；仅反向通道瞬断但设备仍在线（已认证 TCP 断开、GUI 不停止）时才使用 Host 10s 虚拟显示器宽限与 `ensureOnline`。是否让物理 USB 拔插也等待完整 10s 列为 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §10 Q2 待项目负责人决策，不得擅自改变 M0-003 已确认决策。
 6. **ADB push 成功不等于取得**：GUI 必须在收到 Android 明确的读取/取得确认后才把 Token 视为 `Delivered` 并允许连接；若确认超时，Android 保持 `Reconnecting` 或进入 `Error`；M5-007A 决策：本轮 `start()` 不再自动重试交付，旧 Token 作废，由用户重新开始投屏时由 GUI 生成并交付新 Token（详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4 决策 6）。
 
 **实现要求：** 认证门必须在 `Server`/连接层与 `Session` 之间，未认证连接不得触发 `Session.hello`/`resize`/`InputInjector` 等；`AUTH` 失败只返回最小错误（不回显 Token）并关闭当前 TCP，失败计数与并发拒绝遵循 `docs/PROTOCOL.md` §5.2；日志与 `ERROR` 文本不得包含 token；交付/读取确认机制不得把 Token 暴露在普通日志、普通命令行参数或不受限制的环境变量中。
@@ -264,7 +264,7 @@ Android VideoDecoder:
 **统一原则：故障必须被检测 → 停止旧流 → 清理资源 → 通知 GUI/Android；不允许 GUI 显示投屏正常而实际黑屏。**
 
 1. **失败传播到 Session**：`Capturer` 的 `didStopWithError`、`VirtualDisplay` 的 `terminationHandler`、`Encoder` 创建/运行失败必须成为 Session 队列上的事件，进入显式状态迁移。
-2. **显式会话状态**：至少区分 空闲 / 启动中 / 已连接待认证 / 已认证握手 / 建屏中 / 投流中 / 重连宽限 / 失败清理；状态变化反映到 GUI（不能只看 Host 进程是否存活）。
+2. **显式会话状态**：至少区分 空闲 / 启动中 / 已连接待认证 / 已认证（`AUTHENTICATED`，仅认证成功）/ 建屏中 / 投流中（`SESSION_ONLINE`，`HELLO` 成功且流启动成功）/ 重连宽限 / 失败清理；状态变化反映到 GUI（不能只看 Host 进程是否存活），且 GUI `.running` 仅在 `SESSION_ONLINE` 后设置。
 3. **有界重试**：可恢复的瞬时故障（采集流、虚拟屏、编码器、解码器）允许**有界重建一次**；仍失败则停止重试、通过 `ERROR`/`BYE` 通知对端、GUI 显示明确错误。连续失败不得无限循环。
 4. **编解码回退**：按 §7.2；HEVC→H.264 回退最多一次；解码 configure/运行失败必须经 `ERROR` 反馈。
 5. **连接代际**：连接/流回调带递增代际 ID；旧连接的断开/事件不得停掉新连接或误销毁新显示器。

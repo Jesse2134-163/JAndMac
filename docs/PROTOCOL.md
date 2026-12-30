@@ -131,10 +131,10 @@ u8  token[32]      Token 原始字节（不得为可打印日志而编码进协�
 - 载荷长度：method=1 时精确为 `1 + 2 + 32 = 35` 字节。
 - 规则：
   1. Android 建立 TCP 连接后**必须首先发送 `AUTH`**，之后才允许发送任何其他消息。
-  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。认证阶段使用 5 秒 AUTH 超时；认证成功后的连接读超时沿用 §6.3 的 3 秒。**M5-007A 决策（待人工审核）：认证超时与认证完成前连接关闭均不计入 Token 失败次数，且 `failureCount` 跨连接单调不重置；合法格式的错 Token 在读取解析瞬间即计次，因此不得通过反复超时或断开绕过 3 次失败限制。**详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4。
+  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。认证阶段使用 5 秒 AUTH 超时；认证成功后的连接读超时沿用 §6.3 的 3 秒。**M5-007A 决策（待人工审核）：认证超时与认证完成前连接关闭均不计入 Token 失败次数，且 `failureCount` 跨连接单调不重置；合法格式的错 Token 在读取解析瞬间即计次，因此不得通过反复超时或断开绕过 3 次失败限制。** 交错场景须按此判定：2 次合法格式错 Token（`failureCount=2`）→ 任意次 AUTH 超时/认证前断开（仍为 2）→ 第 3 次合法格式错 Token（`failureCount=3`，Token 作废）→ 后续正确 Token 亦以 `AUTH_FAILED` 拒绝（对应 T-08）。详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4、§9。
   3. Host 使用常数时间比较校验 token；`AUTH` 成功前**不得**创建/修改虚拟显示器、启动采集或编码、接受 `TOUCH`/`RESIZE`/`HELLO` 等任何有副作用的操作。**认证失败不得触发旧协议降级或任何绕过认证的路径。**
   4. **失败计数：** 每个 Token 最多允许 **3 次认证尝试**（至多 3 次认证失败）。Host 对已处于 `Delivered`/`Authenticating` 的 Token 比较一个格式合法的 `AUTH`（`method=1`、`tokenLength=32`）且 token 不匹配时，计 1 次认证失败。认证失败后 Host 发送 `ERROR(0x0002 AUTH_FAILED)` 并关闭**当前 TCP 连接**，但**不立即使 Token 失效**；失败次数由 Host 在内存中跨 TCP 连接累计，重新连接不会清零。第 **3 次**认证失败后 Token **立即作废（Invalidated）**，后续即使发送正确 Token 也以 `AUTH_FAILED` 拒绝（不再计入失败次数，状态保持 `Invalidated`），必须由 GUI 生成新 Token。畸形 `AUTH` 按协议错误（`MALFORMED_MESSAGE`）拒绝，不计入失败次数。
-  5. **并发认证：** 同一个 Token 同一时间只允许一个尚未完成认证的 TCP 连接。已有连接处于 `Authenticating` 时，Host 必须拒绝其他并发认证连接（可直接拒绝认证期间到达的新连接，无需等待其发送 `AUTH`）：发送 `ERROR(0x0004 AUTH_IN_PROGRESS)` 并关闭，**不计入该 Token 的失败次数**，不改变 Token 状态，也不影响正在进行的那次认证。并发拒绝不得被用来绕过 3 次失败限制（被拒绝的连接不获得认证尝试）。Token 已 `Authenticated` 后，其他连接不得再次使用该 Token：以 `AUTH_FAILED` 拒绝并关闭，不改变 Token 状态。
+  5. **并发认证与认证槽后续行为：** 同一个 Token 同一时间只允许一个尚未完成认证的 TCP 连接（唯一认证槽）。已有连接 A 处于 `Authenticating` 时，Host 必须拒绝其他并发认证连接（可直接拒绝认证期间到达的新连接，无需等待其发送 `AUTH`）：发送 `ERROR(0x0004 AUTH_IN_PROGRESS)` 并关闭，**不计入该 Token 的失败次数**，不改变 Token 状态，也不影响 A 继续认证；`AUTH_IN_PROGRESS` 全程不计失败次数。认证槽结果决定后续连接行为：① **A 认证成功** → Token 转为 `Authenticated` 并消费、绑定 A，此后所有其他连接（含并发在途）一律以 `ERROR(0x0002 AUTH_FAILED)` 拒绝并关闭，**不再返回 `AUTH_IN_PROGRESS`**，不影响 A；② **A 5 秒超时或认证完成前断开** → 释放认证槽、Token 退回 `Delivered`（失败计数不重置），后续连接才允许重新竞争唯一认证槽。并发拒绝不得被用来绕过 3 次失败限制（被拒绝的连接不获得认证尝试）。
   6. **认证成功与消费：** `AUTH` 校验成功后 Token 立即标记为已消费（`Authenticated`）并绑定到该成功的 TCP 连接；其他 TCP 连接不得再次使用同一 Token（以 `AUTH_FAILED` 拒绝并关闭该连接，不改变 Token 状态，也不影响已绑定连接）。认证成功后的连接正常断开、Host 停止、GUI 停止或会话结束时，Token 立即失效（`Invalidated`），后续重连必须由 GUI 生成并安全下发新 Token。**认证失败导致 TCP 关闭与认证成功后的连接断开是两种情况：前者在未达到 3 次前不使 Token 失效，后者立即使已消费的 Token 失效。**
   7. **生成与交付：** Token 为 GUI 生成的 32 字节（256 bit）随机凭据，采用 CSPRNG；这里“会话”指单个 Token 从生成到失效的生命周期，GUI 一次投屏会话中的每次（重）连接都必须生成新 Token，同一时刻至多一个有效 Token；GUI 生成新 Token 时旧 Token 立即失效。仅当 Host 已载入 Token 且 Android 已明确确认读取/取得该 Token 后才进入 `Delivered`；`adb push` 成功不等于 Android 已读取。Android 在确认取得 Token 前不得发起认证连接。
   8. **Android 断线重连：** Android 检测到已建立的 TCP 连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 状态等待 GUI 下发新 Token。GUI 生成新的随机 Token 并按安全方式交付，收到 Android 明确的读取确认后才允许 Android 发起新的 TCP 连接；新连接必须重新执行 `AUTH`。交付或重新连接超时后 Android 进入 `Error` 并显示明确错误。**M5-007A 决策（待人工审核）：交付超时 10 秒；GUI→Host 经继承 stdin 管道，GUI→Android 经 0600 临时文件 + `adb push` 到应用专属外部目录，Android 读删后写非敏感 `sessionID` ack，GUI 校验 ack 后向 Host 发 `DELIVERED` 控制行**；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §5。等待新 Token 期间不得发起 TCP 连接；持有新 Token 后可使用现有 1 秒重连节奏发起新的认证连接。不得复用已经消费或失效的 Token。
@@ -142,6 +142,7 @@ u8  token[32]      Token 原始字节（不得为可打印日志而编码进协�
   10. Token 不得写入普通日志、错误消息（`ERROR` 的文本不得回显 token）、`ps` 可见的普通命令行参数、不受限制的环境变量或持久化配置。
 - Token 的安全传递方式、读取确认与引导流程见 `docs/ARCHITECTURE.md` §6.3；此处只规定线上格式与生命周期规则。
 - 不要求 `AUTH` 的独立成功 ACK：认证成功后 Android 直接发送 `HELLO`；Host 若拒绝则发 `ERROR` 并关闭。
+- **命名澄清（`AUTH_OK` 非网络消息）：** 本协议没有 `AUTH_OK` 消息类型，也不存在对应 Type 编号或 TCP 载荷。`AUTH_OK` 仅是 Mac Host 通过 stdout 输出的 token-free 内部状态行，供 GUI 内部状态协调（认证成功里程碑）；会话真正在线（收到 `HELLO` 且流启动成功）由 Host 另一条 stdout 内部状态行 `SESSION_ONLINE` 通知 GUI，GUI 仅在此时设置 `phase = .running`。二者均不写入 TCP、Android 不解析，不增加协议消息类型、错误码或改变 5 字节头。详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §2.1、§3.2。
 
 #### 5.2.1 Token 状态及其转换（【V1 目标】）
 
@@ -161,7 +162,9 @@ Created ──交付并确认──> Delivered ──唯一认证连接──> A
 Delivered / Authenticating ──超时或认证完成前断开──> Delivered（不计入失败次数、计数不重置；实际通常由新 Token 替换）
 Delivered / Authenticating / Created ──GUI 生成新 Token / 会话终止 / Host 停止──> Invalidated
 Authenticated ──连接断开 / Host 停止 / GUI 停止 / 会话结束 / GUI 生成新 Token──> Invalidated
-并发连接 ──拒绝（ERROR AUTH_IN_PROGRESS + 关闭）──> Token 状态与失败计数不变
+主连接认证中：并发连接 ──拒绝（ERROR AUTH_IN_PROGRESS + 关闭）──> Token 状态与失败计数不变
+主连接认证成功：后续连接 ──拒绝（ERROR AUTH_FAILED + 关闭）──────> Token 保持 Authenticated 并绑定主连接
+主连接超时/认证前断开 ──> 释放认证槽，Token 退回 Delivered（计数不重置），后续连接重新竞争
 ```
 
 - 状态与失败计数仅保存在 GUI/Host 内存中，不持久化；`Invalidated` 后记录可丢弃。
@@ -322,6 +325,8 @@ Android                      TCP 连接                      Host
    │<──────────────────────────────────────────────────────────│  关闭连接、停流、清理；已认证 Token 失效（Invalidated）
 ```
 
+> 上图中 `AUTH` 之后 TCP 上直接是 `HELLO`，**没有 `AUTH_OK` 网络消息**；Host stdout 的 `AUTH_OK` 与 `SESSION_ONLINE` 仅为 GUI 内部状态行，不属于本协议（见 §5.2 命名澄清）。
+
 ### 6.2 状态与允许消息矩阵（【V1 目标】）
 
 | 连接状态 | 允许收到的 Android→Host 消息 | 说明 |
@@ -339,7 +344,7 @@ Android                      TCP 连接                      Host
 - Host 接收超时：**3 秒**（`SO_RCVTIMEO`）；超时视为链路失效并断开（保留现有实现）。
 - Android 读取超时：**收到 `CONFIG` 前 30 秒**（容忍建屏等待），**收到 `CONFIG` 后收紧到 3 秒**（保留现有实现）。
 - Android 重连间隔 1 秒（保留现有实现；接入 V1 认证后，Android 断线或认证失败后停止使用旧 Token，进入 `Reconnecting` 等待 GUI 下发并经读取确认的新 Token 后才重试，见 §5.2）。
-- Host 断开后保留虚拟显示器 **10 秒** 宽限（`reconnectGraceSeconds`）；已认证连接断开使旧 Token 失效，Android 须等待 GUI 重新下发并确认取得新 Token 后才能重连，宽限期内未完成新 Token 交付与认证则到期销毁显示；重连后按既有 `ensureOnline` 处理（保留现有实现与宽限，接入 AUTH 后按 §5.2 协调）。
+- Host 断开后保留虚拟显示器 **10 秒** 宽限（`reconnectGraceSeconds`）；该宽限适用于**已认证 TCP 连接断开且设备仍在线的反向通道瞬断**。已认证连接断开使旧 Token 失效，Android 须等待 GUI 重新下发并确认取得新 Token 后才能重连，宽限期内未完成新 Token 交付与认证则到期销毁显示；重连后按既有 `ensureOnline` 处理（保留现有实现与宽限，接入 AUTH 后按 §5.2 协调）。物理 USB 拔插时 GUI 现有约 3 秒设备丢失检测即结束会话并销毁显示器，不等待该 10 秒宽限；两者适用范围与待决策问题见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §6-A、§10 Q2。
 - `AUTH` 超时：连接接受后 5 秒（V1 新增目标）。
 
 ---
