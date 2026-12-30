@@ -11,107 +11,280 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** What the phone tells the Mac in HELLO. Read fresh on every connect. */
 class ScreenInfo(val width: Int, val height: Int, val dpi: Int, val maxFps: Int, val codecMask: Int)
 
 /**
- * Socket to the Mac at 127.0.0.1:port (adb reverse carries it over USB). Reconnects every 1 s.
- * Reader thread parses messages; one writer thread sends everything outgoing.
+ * Socket to the Mac at 127.0.0.1:port (adb reverse carries it over USB).
+ *
+ * Authentication flow on every socket (M5-007D-02B-02):
+ *   connect -> AUTH -> HELLO (serialized, no interleaving) -> PING enabled -> read Host messages.
+ * The first valid Host application message confirms authentication (there is no TCP AUTH_OK);
+ * the Token is zeroized immediately at that point. AUTH_IN_PROGRESS allows two 1 s retries with
+ * the same Token; the third exhausts it. Every other auth error clears the Token and stops.
+ * The reader thread parses messages; one writer thread sends everything outgoing.
  */
 class Connection(
     private val port: Int,
-    private val decoder: VideoDecoder,
+    private val decoder: VideoDecoder?,
     private val screenInfo: () -> ScreenInfo,
     private val onStreamConfig: (StreamConfig) -> Unit,
     private val onCursor: (CursorState) -> Unit,
+    private val credentials: SessionCredentialSource,
+    private val onRetryExhausted: (epoch: Long, sessionID: String) -> Unit = { _, _ -> },
+    private val nowMicros: () -> Long = { SystemClock.elapsedRealtimeNanos() / 1000 },
+    private val nowMillis: () -> Long = { SystemClock.elapsedRealtime() },
+    private val sleepMillis: (Long) -> Unit = { ms ->
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            // stop() interrupts the reader so a 1 s backoff wakeup happens immediately
+        }
+    },
 ) {
+    private enum class Outcome { RETRY_AFTER_1S, TERMINAL }
+
     @Volatile private var running = true
     @Volatile private var socket: Socket? = null
     @Volatile private var out: OutputStream? = null
+    /** Epoch of the current socket attempt; 0 when none/stopped. Global so two Connections never share one. */
+    @Volatile private var currentEpoch = 0L
+    /** Epoch whose AUTH+HELLO has been fully written; PING may only be sent while equal. */
+    @Volatile private var pingEpoch = 0L
+    /** Epoch confirmed authenticated; normal send() is only allowed while equal. */
+    @Volatile private var authenticatedEpoch = 0L
     /** True once CONFIG arrived on the current connection; drives the tightened read timeout. */
     @Volatile private var streamStarted = false
+    private val started = AtomicBoolean(false)
+    private val writeLock = Any()
+    private val authState = AndroidAuthState()
     private val writer = Executors.newSingleThreadScheduledExecutor()
     private val reader = Thread(::readLoop, "reader")
 
     fun start() {
+        if (!started.compareAndSet(false, true)) return
+        if (!running) return
+        if (!credentials.isAvailable()) {
+            Log.w(Protocol.TAG, "no valid session credentials; not connecting")
+            running = false
+            writer.shutdownNow()
+            return
+        }
         reader.start()
         writer.scheduleWithFixedDelay({
-            if (out != null) write(Protocol.ping(SystemClock.elapsedRealtimeNanos() / 1000))
+            val epoch = pingEpoch
+            if (running && epoch != 0L) {
+                writeLocked(epoch, Protocol.ping(nowMicros()), requirePing = true)
+            }
         }, 1, 1, TimeUnit.SECONDS)
     }
 
+    /**
+     * Stops the connection and prevents any further reconnect. Waits for the reader thread to
+     * terminate so the caller may zeroize the Token afterwards without any concurrent reader.
+     */
     fun stop() {
         running = false
+        currentEpoch = 0L
+        pingEpoch = 0L
+        authenticatedEpoch = 0L
         closeSocket()
         writer.shutdownNow()
-    }
-
-    fun send(message: ByteArray) {
-        if (out == null || !running) return
-        runCatching { writer.execute { write(message) } } // rejected only while shutting down
-    }
-
-    private fun write(message: ByteArray) {
-        val o = out ?: return
-        try {
-            o.write(message)
-            o.flush()
-        } catch (e: IOException) {
-            Log.w(Protocol.TAG, "write failed: ${e.message}")
-            closeSocket()
+        if (reader.isAlive && Thread.currentThread() !== reader) {
+            reader.interrupt()
+            try {
+                reader.join(5000)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
+    }
+
+    /** Current connection epoch (for callback validation in the Activity). */
+    fun currentEpoch(): Long = currentEpoch
+
+    internal fun isEpochCurrent(epoch: Long): Boolean = running && currentEpoch == epoch
+
+    internal fun isReaderAlive(): Boolean = reader.isAlive
+
+    /** Normal outgoing messages are gated until the first valid Host message proved auth success. */
+    fun send(message: ByteArray) {
+        if (!running) return
+        val epoch = authenticatedEpoch
+        if (epoch == 0L) return
+        runCatching {
+            writer.execute { writeLocked(epoch, message, requirePing = false) }
+        } // rejected only while shutting down
+    }
+
+    /**
+     * Single serialized write path shared by PING, normal messages and the AUTH+HELLO handshake
+     * (the handshake carries [writeLock] while writing both frames). A queued task from an old
+     * epoch is discarded here, so it can never land in the next socket.
+     */
+    private fun writeLocked(epoch: Long, message: ByteArray, requirePing: Boolean): Boolean {
+        synchronized(writeLock) {
+            if (!running || currentEpoch != epoch) return false
+            if (requirePing) {
+                if (pingEpoch != epoch) return false
+            } else {
+                if (authenticatedEpoch != epoch) return false
+            }
+            val o = out ?: return false
+            return try {
+                o.write(message)
+                o.flush()
+                true
+            } catch (e: IOException) {
+                Log.w(Protocol.TAG, "write failed: ${e.message}")
+                closeSocketForEpoch(epoch)
+                false
+            }
+        }
+    }
+
+    private fun closeSocketForEpoch(epoch: Long) {
+        if (currentEpoch != epoch) return
+        out = null
+        runCatching { socket?.close() }
     }
 
     private fun closeSocket() {
         out = null
-        runCatching { socket?.close() }
+        val s = socket
+        socket = null
+        runCatching { s?.close() }
+    }
+
+    private fun sleepInterruptibly(ms: Long): Boolean {
+        if (!running) return false
+        sleepMillis(ms)
+        return running
     }
 
     private fun readLoop() {
         var waitingLogged = false
         while (running) {
+            val creds = credentials
+            if (!creds.isAvailable()) break
+            val epoch = NEXT_EPOCH.incrementAndGet()
+            val authMessage = creds.acquireAuthMessage(epoch)
+            if (authMessage == null) {
+                if (!running || !creds.isAvailable()) break
+                // Another connection holds the Token's auth lease: wait and retry, never connect.
+                if (!sleepInterruptibly(1000)) break
+                continue
+            }
+            currentEpoch = epoch
+            if (!running || !authState.beginAttempt()) {
+                authMessage.fill(0)
+                creds.releaseAuth(epoch)
+                if (currentEpoch == epoch) currentEpoch = 0L
+                break
+            }
+            var terminal = false
+            var s: Socket? = null
             try {
-                val s = Socket()
-                s.tcpNoDelay = true
-                s.connect(InetSocketAddress("127.0.0.1", port), 1000)
-                // Before CONFIG arrives the Mac sends NOTHING on this socket — it is busy
-                // registering the virtual display, which can take tens of seconds when
-                // WindowServer is slow. A flat 3 s read timeout killed the link long before
-                // the Mac was ready: the phone reconnected, the Mac restarted the wait, and
-                // the cycle never converged (observed in the field). Give the pre-stream phase
-                // a generous grace; handleMessages tightens it back to 3 s at CONFIG.
-                s.soTimeout = 30000
-                socket = s
-                streamStarted = false
-                val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
-                out = s.getOutputStream()
-                val info = screenInfo()
-                send(Protocol.hello(info.width, info.height, info.dpi, info.maxFps, info.codecMask))
-                Log.i(Protocol.TAG, "connected; HELLO ${info.width}x${info.height} ${info.dpi}dpi ${info.maxFps}fps codecs=${info.codecMask}")
-                waitingLogged = false
-                handleMessages(input)
+                val sock = Socket()
+                s = sock
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress("127.0.0.1", port), 1000)
+                if (!running || currentEpoch != epoch) {
+                    terminal = true
+                } else {
+                    socket = sock
+                    streamStarted = false
+                    val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 1 shl 16))
+                    val output = sock.getOutputStream()
+                    out = output
+                    val info = screenInfo()
+                    val hello = Protocol.hello(info.width, info.height, info.dpi, info.maxFps, info.codecMask)
+                    val wrote = synchronized(writeLock) {
+                        if (!running || currentEpoch != epoch || out !== output) {
+                            authMessage.fill(0)
+                            false
+                        } else {
+                            writeMessagePairWipingFirst(output, authMessage, hello)
+                        }
+                    }
+                    if (!wrote) throw IOException("AUTH/HELLO write failed")
+                    // AUTH + HELLO are on the wire: PING may start now, without waiting for CONFIG.
+                    pingEpoch = epoch
+                    waitingLogged = false
+                    Log.i(Protocol.TAG, "connected; AUTH sent; HELLO ${info.width}x${info.height} ${info.dpi}dpi ${info.maxFps}fps codecs=${info.codecMask}")
+                    val outcome = handleMessages(epoch, input)
+                    if (outcome == Outcome.TERMINAL) terminal = true
+                }
             } catch (e: IOException) {
                 if (!waitingLogged) Log.i(Protocol.TAG, "waiting for host (${e.message ?: e.javaClass.simpleName})")
                 waitingLogged = true
+                if (authState.state == AuthState.AUTHENTICATED) {
+                    // Token already consumed: an authenticated connection must not reconnect.
+                    authState.onDisconnected()
+                    terminal = true
+                } else if (running) {
+                    // Ordinary EOF/IO error before auth: keep Token, 1 s rhythm, count untouched.
+                    authState.onDisconnected()
+                } else {
+                    terminal = true
+                }
+            } catch (e: ProtocolException) {
+                Log.w(Protocol.TAG, "protocol error during connection: ${e.message}")
+                if (authState.state == AuthState.AUTHENTICATED) {
+                    authState.onDisconnected()
+                    terminal = true
+                } else if (running) {
+                    authState.onDisconnected()
+                } else {
+                    terminal = true
+                }
             } finally {
-                closeSocket()
+                pingEpoch = 0L
+                authenticatedEpoch = 0L
+                authMessage.fill(0)
+                if (socket === s) {
+                    socket = null
+                    out = null
+                }
+                runCatching { s?.close() }
+                creds.releaseAuth(epoch)
+                if (currentEpoch == epoch) currentEpoch = 0L
                 onCursor(CursorState.HIDDEN)
-                decoder.reset()
+                decoder?.reset()
             }
-            if (running) SystemClock.sleep(1000)
+            if (!running || terminal) break
+            if (!sleepInterruptibly(1000)) break
         }
+        running = false
+        pingEpoch = 0L
+        authenticatedEpoch = 0L
+        currentEpoch = 0L
+        closeSocket()
+        writer.shutdownNow()
     }
 
-    private fun handleMessages(input: DataInputStream) {
+    private fun handleMessages(epoch: Long, input: DataInputStream): Outcome {
         var frames = 0
-        var statsStart = SystemClock.elapsedRealtime()
-        while (running) {
+        var statsStart = nowMillis()
+        while (running && currentEpoch == epoch) {
             val type = input.readUnsignedByte()
             val length = input.readInt()
             if (length < 0 || length > Protocol.MAX_MESSAGE) throw IOException("bad message length $length")
             val payload = ByteArray(length)
             input.readFully(payload)
+            if (authenticatedEpoch != epoch) {
+                if (type == Protocol.ERROR_TO_CLIENT) {
+                    return handleAuthError(epoch, payload)
+                }
+                validatePreAuthHostMessage(type, length)
+                // First valid Host application message: authentication succeeded (no AUTH_OK).
+                authState.onAuthenticated()
+                credentials.zeroize()
+                authenticatedEpoch = epoch
+            }
             when (type) {
                 Protocol.CONFIG -> {
                     if (length < 11) throw IOException("bad CONFIG length $length")
@@ -132,7 +305,7 @@ class Connection(
                     val cfg = StreamConfig(codec, w, h, fps, ptW, ptH, payload.copyOfRange(psOffset, payload.size))
                     Log.i(Protocol.TAG, "CONFIG ${cfg.mime} ${w}x$h @${fps}fps display ${ptW}x${ptH}pt")
                     onStreamConfig(cfg)
-                    decoder.configure(cfg)
+                    decoder?.configure(cfg)
                     // The stream is live: back to the tight liveness timeout.
                     streamStarted = true
                     socket?.soTimeout = 3000
@@ -142,9 +315,9 @@ class Connection(
                     val key = payload[0].toInt() and 1 == 1
                     val pts = ByteBuffer.wrap(payload, 1, 8).long
                     // Copy straight into MediaCodec later: pass the payload slice, no extra array copy.
-                    decoder.submit(payload, 9, length - 9, pts, key)
+                    decoder?.submit(payload, 9, length - 9, pts, key)
                     frames++
-                    val now = SystemClock.elapsedRealtime()
+                    val now = nowMillis()
                     if (now - statsStart >= 5000) {
                         Log.i(Protocol.TAG, "received ${"%.1f".format(frames * 1000.0 / (now - statsStart))} fps")
                         frames = 0
@@ -160,13 +333,104 @@ class Connection(
                     onCursor(CursorState(visible, shape, x, y))
                 }
                 Protocol.PONG -> {
+                    if (length < 8) throw IOException("bad PONG length $length")
                     val sent = ByteBuffer.wrap(payload).long
-                    val rttMs = (SystemClock.elapsedRealtimeNanos() / 1000 - sent) / 1000.0
+                    val rttMs = (nowMicros() - sent) / 1000.0
                     Log.d(Protocol.TAG, "rtt ${"%.2f".format(rttMs)} ms")
                 }
                 Protocol.BYE -> throw IOException("host said BYE")
+                Protocol.ERROR_TO_CLIENT -> {
+                    val err = try {
+                        parseError(Protocol.ERROR_TO_CLIENT, payload)
+                    } catch (e: ProtocolException) {
+                        throw IOException("malformed host ERROR")
+                    }
+                    Log.w(Protocol.TAG, "host error code=0x${"%04x".format(err.code)}")
+                    throw IOException("host error code ${err.code}")
+                }
                 else -> throw IOException("unknown message type $type")
             }
         }
+        return Outcome.TERMINAL
+    }
+
+    private fun validatePreAuthHostMessage(type: Int, length: Int) {
+        when (type) {
+            Protocol.CONFIG -> if (length < 11) throw IOException("bad CONFIG length $length")
+            Protocol.FRAME -> if (length < 10) throw IOException("bad FRAME length $length")
+            Protocol.CURSOR -> if (length < 6) throw IOException("bad CURSOR length $length")
+            Protocol.PONG -> if (length < 8) throw IOException("bad PONG length $length")
+            Protocol.BYE -> {}
+            else -> throw IOException("unknown message type $type")
+        }
+    }
+
+    private fun handleAuthError(epoch: Long, payload: ByteArray): Outcome {
+        val parsed = try {
+            parseError(Protocol.ERROR_TO_CLIENT, payload)
+        } catch (e: ProtocolException) {
+            // Malformed ERROR (including unknown codes rejected by the strict parser) is a
+            // protocol error: never an AUTH_IN_PROGRESS retry. Clear the Token and stop.
+            Log.w(Protocol.TAG, "malformed ERROR during auth: ${e.message}")
+            val decision = authState.onMalformedError()
+            if (decision === AuthDecision.ClearTokenAndStop) credentials.zeroize()
+            return Outcome.TERMINAL
+        }
+        val decision = authState.onAuthError(parsed.code)
+        return when (decision) {
+            is AuthDecision.RetryAfter1s -> {
+                Log.i(Protocol.TAG, "auth in progress; retry ${authState.inProgressCount}/2 after 1s")
+                Outcome.RETRY_AFTER_1S
+            }
+            is AuthDecision.RetryExhausted -> {
+                Log.w(Protocol.TAG, "auth in progress retries exhausted")
+                val sid = credentials.sessionID
+                credentials.zeroize()
+                if (sid != null && sid.isNotEmpty() && running && currentEpoch == epoch) {
+                    runCatching { onRetryExhausted(epoch, sid) }
+                        .onFailure { Log.w(Protocol.TAG, "retry-exhausted callback failed: ${it.javaClass.simpleName}") }
+                }
+                Outcome.TERMINAL
+            }
+            is AuthDecision.ClearTokenAndStop -> {
+                // Non-sensitive: only the numeric error code, never the Token.
+                Log.w(Protocol.TAG, "auth failed (code=0x${"%04x".format(parsed.code)}); token cleared")
+                credentials.zeroize()
+                Outcome.TERMINAL
+            }
+            else -> {
+                Log.w(Protocol.TAG, "unexpected auth decision; token cleared")
+                credentials.zeroize()
+                Outcome.TERMINAL
+            }
+        }
+    }
+
+    companion object {
+        /** Process-wide unique epoch so two Connection instances can never claim the same lease. */
+        private val NEXT_EPOCH = AtomicLong(0)
+    }
+}
+
+/**
+ * Writes AUTH then HELLO back-to-back to [output] (flush after each) and always wipes the AUTH
+ * message buffer in `finally`, including on failure. Callers serialize this with the connection's
+ * single write path so no other message can be interleaved between the two frames.
+ */
+internal fun writeMessagePairWipingFirst(
+    output: OutputStream,
+    first: ByteArray,
+    second: ByteArray,
+): Boolean {
+    return try {
+        output.write(first)
+        output.flush()
+        output.write(second)
+        output.flush()
+        true
+    } catch (e: IOException) {
+        false
+    } finally {
+        first.fill(0)
     }
 }

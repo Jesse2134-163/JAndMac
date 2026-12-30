@@ -46,7 +46,9 @@ sealed class SessionAuthInput {
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private val ui = Handler(Looper.getMainLooper())
     private var sessionCredentials: SessionCredentials? = null
+    private var credentialStore: SessionCredentialStore? = null
     private var sessionInput: SessionAuthInput = SessionAuthInput.WaitingForToken
+    @Volatile private var destroyed = false
     private lateinit var root: FrameLayout
     private lateinit var view: SurfaceView
     private lateinit var cursorView: CursorView
@@ -105,9 +107,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
 
         // M5-007D-02A: read/validate/delete the delivered Token file and write the ACK before the
-        // connection layer is even constructed. M5-007D-02B will consume the verified credentials
-        // to send AUTH first; the TCP message order here is intentionally unchanged for now.
+        // connection layer is even constructed.
         loadSessionToken()
+        val store = SessionCredentialStore(sessionCredentials)
+        credentialStore = store
 
         val port = intent.getIntExtra("port", Protocol.DEFAULT_PORT)
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
@@ -115,6 +118,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             port, decoder, ::screenInfo,
             onStreamConfig = { cfg -> ui.post { onStreamConfig(cfg) } },
             onCursor = { state -> onCursor(state) },
+            credentials = store,
+            onRetryExhausted = { epoch, sessionID -> onRetryExhausted(epoch, sessionID) },
         )
         view.setOnTouchListener(TouchSender { connection.send(it) })
         Log.i(Protocol.TAG, "started, port $port")
@@ -130,14 +135,39 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         super.onDestroy()
+        destroyed = true
         if (::cursorPopup.isInitialized && cursorPopup.isShowing) cursorPopup.dismiss()
-        if (started) connection.stop()
-        decoder.release()
+        // stop() joins the reader thread: no connection thread can read the Token afterwards.
+        if (::connection.isInitialized) connection.stop()
+        if (::decoder.isInitialized) decoder.release()
+        credentialStore?.zeroize()
         sessionCredentials?.zeroize()
         sessionCredentials = null
         if (sessionInput is SessionAuthInput.TokenReady) {
             // Non-sensitive lifecycle marker: proves the in-memory Token was cleared on destroy.
             Log.i(Protocol.TAG, "session token cleared")
+        }
+    }
+
+    /**
+     * Writes the retry-exhausted notification on behalf of the Connection (which has no Activity
+     * Context). Validated against the current Connection/epoch/session so a late callback from an
+     * old Activity or an old connection epoch can never pollute a new session.
+     */
+    private fun onRetryExhausted(epoch: Long, sessionID: String) {
+        if (destroyed) return
+        if (!::connection.isInitialized || connection.currentEpoch() != epoch) return
+        if (sessionCredentials?.sessionID != sessionID) return
+        val dir = getExternalFilesDir(null)
+        if (dir == null) {
+            Log.w(Protocol.TAG, "retry-exhausted not written: no files directory")
+            return
+        }
+        // Non-sensitive outcome only; the Token is already zeroized and never logged.
+        if (SessionTokenFile.writeRetryExhausted(dir, sessionID)) {
+            Log.i(Protocol.TAG, "retry-exhausted written, sessionID=$sessionID")
+        } else {
+            Log.w(Protocol.TAG, "retry-exhausted write failed")
         }
     }
 
@@ -180,7 +210,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!started) {
             started = true
             sentSize = currentSize()
-            connection.start()
+            // TokenUnavailable: never open a TCP connection without a verified session Token.
+            if (sessionCredentials != null && credentialStore?.isAvailable() == true) {
+                connection.start()
+            } else {
+                Log.w(Protocol.TAG, "session token unavailable; connection not started")
+            }
         }
     }
 

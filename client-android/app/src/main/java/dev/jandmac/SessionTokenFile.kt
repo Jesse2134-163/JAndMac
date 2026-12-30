@@ -16,6 +16,7 @@ import java.nio.file.StandardCopyOption
  * AUTH exchange lands in M5-007D-02B).
  */
 class SessionCredentials(val sessionID: String, val token: ByteArray) {
+    @Synchronized
     fun zeroize() {
         token.fill(0)
     }
@@ -61,6 +62,9 @@ object SessionTokenFile {
      * after the temporary file has been fully written, flushed and fsynced.
      */
     const val ACK_TEMP_FILE_NAME = ".jandmac-session.ack.tmp"
+
+    /** Fixed temp name for the retry-exhausted notification (same directory as the final file). */
+    const val RETRY_EXHAUSTED_TEMP_FILE_NAME = ".jandmac-session.retry-exhausted.tmp"
 
     const val SESSION_ID_LENGTH = 16
     const val TOKEN_HEX_LENGTH = 64
@@ -146,19 +150,64 @@ object SessionTokenFile {
         sessionID: String,
         rename: (File, File) -> Unit = ::atomicReplace,
     ): Boolean {
-        val tempFile = File(directory, ACK_TEMP_FILE_NAME)
-        val ackFile = File(directory, ACK_FILE_NAME)
         val ackBytes = (sessionID + "\n").toByteArray(Charsets.US_ASCII)
+        return writeFixedFileAtomically(
+            directory, ACK_TEMP_FILE_NAME, ACK_FILE_NAME, ackBytes, rename,
+        )
+    }
+
+    /**
+     * Publishes the `retry-exhausted` notification atomically:
+     * `sessionID + "\n"` (strictly 17 bytes, never contains the Token) in
+     * [RETRY_EXHAUSTED_FILE_NAME]. Uses a same-directory temp file, flush + fsync and an atomic
+     * rename; on any failure the temp file is removed and `false` is returned. An invalid
+     * sessionID is rejected before touching the filesystem.
+     */
+    fun writeRetryExhausted(
+        directory: File,
+        sessionID: String,
+        rename: (File, File) -> Unit = ::atomicReplace,
+    ): Boolean {
+        if (!isValidSessionID(sessionID)) return false
+        val bytes = (sessionID + "\n").toByteArray(Charsets.US_ASCII)
+        return writeFixedFileAtomically(
+            directory, RETRY_EXHAUSTED_TEMP_FILE_NAME, RETRY_EXHAUSTED_FILE_NAME, bytes, rename,
+        )
+    }
+
+    /** True only for a 16-character lowercase hexadecimal sessionID. */
+    fun isValidSessionID(sessionID: String): Boolean {
+        if (sessionID.length != SESSION_ID_LENGTH) return false
+        for (c in sessionID) {
+            if (c !in '0'..'9' && c !in 'a'..'f') return false
+        }
+        return true
+    }
+
+    /**
+     * Shared atomic fixed-content publication: write complete [bytes] to the same-directory temp
+     * file, flush + fsync, then atomically rename onto the final name. The bytes buffer is wiped
+     * in every outcome; a failed publish removes any temp file and returns false.
+     */
+    private fun writeFixedFileAtomically(
+        directory: File,
+        tempName: String,
+        finalName: String,
+        bytes: ByteArray,
+        rename: (File, File) -> Unit,
+    ): Boolean {
+        val tempFile = File(directory, tempName)
+        val finalFile = File(directory, finalName)
         var published = false
         try {
             // Remove a stale temp file from an interrupted previous attempt, if any.
             if (tempFile.exists() && !tempFile.delete()) return false
             FileOutputStream(tempFile, false).use { out ->
-                out.write(ackBytes)
+                out.write(bytes)
                 out.flush()
                 out.fd.sync()
             }
-            rename(tempFile, ackFile)
+            rename(tempFile, finalFile)
             published = true
             return true
         } catch (e: IOException) {
@@ -166,7 +215,7 @@ object SessionTokenFile {
         } catch (e: RuntimeException) {
             return false
         } finally {
-            ackBytes.fill(0)
+            bytes.fill(0)
             if (!published && tempFile.exists()) {
                 tempFile.delete()
             }

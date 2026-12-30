@@ -269,4 +269,123 @@ class SessionTokenFileTest {
         creds.zeroize()
         assertArrayEquals(ByteArray(32), creds.token)
     }
+
+    // --- M5-007D-02B-02: retry-exhausted notification ---
+
+    private fun retryFile(dir: File) = File(dir, SessionTokenFile.RETRY_EXHAUSTED_FILE_NAME)
+    private fun retryTempFile(dir: File) = File(dir, SessionTokenFile.RETRY_EXHAUSTED_TEMP_FILE_NAME)
+
+    // 27, 28, 29
+    @Test
+    fun retryExhaustedContainsStrictlySessionIdAndLfWithoutToken() {
+        val dir = dir()
+        assertTrue("writeRetryExhausted must succeed", SessionTokenFile.writeRetryExhausted(dir, sid))
+
+        val file = retryFile(dir)
+        assertTrue("retry-exhausted file must exist", file.isFile)
+        val bytes = file.readBytes()
+        assertEquals("content must be strictly sessionID + LF", sid + "\n", String(bytes, Charsets.US_ASCII))
+        assertEquals("content length must be strictly 17 bytes", 17, bytes.size)
+        assertEquals(17L, file.length())
+        assertEquals('\n'.code.toByte(), bytes.last())
+        val text = String(bytes, Charsets.US_ASCII)
+        assertFalse("notification must never contain the Token hex", text.contains(tokenHex))
+        assertFalse("temporary file must not remain", retryTempFile(dir).exists())
+    }
+
+    // 30
+    @Test
+    fun retryExhaustedIsPublishedAtomicallyOnlyAfterCompleteTempWrite() {
+        val dir = dir()
+        var tempName: String? = null
+        var finalName: String? = null
+        var tempContentAtRename: String? = null
+        var tempExistedAtRename = false
+        var finalExistedBeforeRename = true
+
+        val ok = SessionTokenFile.writeRetryExhausted(dir, sid) { src, dst ->
+            tempName = src.name
+            finalName = dst.name
+            tempExistedAtRename = src.isFile
+            finalExistedBeforeRename = dst.exists()
+            tempContentAtRename = String(src.readBytes(), Charsets.US_ASCII)
+            SessionTokenFile.atomicReplace(src, dst)
+        }
+
+        assertTrue(ok)
+        assertEquals(SessionTokenFile.RETRY_EXHAUSTED_TEMP_FILE_NAME, tempName)
+        assertEquals(SessionTokenFile.RETRY_EXHAUSTED_FILE_NAME, finalName)
+        assertTrue("temp file must be complete before rename", tempExistedAtRename)
+        assertFalse("final notification must not exist before the atomic rename", finalExistedBeforeRename)
+        assertEquals(sid + "\n", tempContentAtRename)
+        assertEquals(17, tempContentAtRename!!.toByteArray(Charsets.US_ASCII).size)
+        assertFalse("temp file must not remain after publish", retryTempFile(dir).exists())
+        assertTrue(retryFile(dir).isFile)
+    }
+
+    // 31
+    @Test
+    fun retryExhaustedWriteFailureDoesNotReportSuccessOrLeaveTempFile() {
+        val dir = dir()
+        // A read-only directory makes creating the temp file fail deterministically.
+        assertTrue(dir.setWritable(false))
+        try {
+            val ok = SessionTokenFile.writeRetryExhausted(dir, sid)
+            assertFalse("write failure must not report success", ok)
+            assertFalse("final notification must not exist on write failure", retryFile(dir).exists())
+            assertFalse("temporary file must not remain after write failure", retryTempFile(dir).exists())
+        } finally {
+            dir.setWritable(true)
+        }
+    }
+
+    // 32
+    @Test
+    fun retryExhaustedRenameFailureCleansTempFileAndDoesNotReportSuccess() {
+        val dir = dir()
+        val ok = SessionTokenFile.writeRetryExhausted(dir, sid) { _, _ ->
+            throw IOException("simulated rename failure")
+        }
+        assertFalse("rename failure must not report success", ok)
+        assertFalse("temporary file must be cleaned after rename failure", retryTempFile(dir).exists())
+        assertFalse("final notification must not exist after rename failure", retryFile(dir).exists())
+
+        val blocked = this.dir()
+        assertTrue(File(blocked, SessionTokenFile.RETRY_EXHAUSTED_FILE_NAME).mkdir())
+        assertFalse(SessionTokenFile.writeRetryExhausted(blocked, sid))
+        assertFalse(retryTempFile(blocked).exists())
+        assertFalse(retryFile(blocked).isFile)
+    }
+
+    // 33
+    @Test
+    fun invalidSessionIdIsRejectedByWriteRetryExhausted() {
+        val bad = listOf(
+            "",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "0123456789ABCDEF",
+            "0123456789abcdeg",
+            "0123456789abcde\n",
+        )
+        for (sid in bad) {
+            val dir = dir()
+            assertFalse("sessionID '$sid' must be rejected", SessionTokenFile.writeRetryExhausted(dir, sid))
+            assertFalse("no final file for invalid sessionID", retryFile(dir).exists())
+            assertFalse("no temp file for invalid sessionID", retryTempFile(dir).exists())
+        }
+        assertFalse(SessionTokenFile.isValidSessionID("0123456789ABCDEF"))
+        assertFalse(SessionTokenFile.isValidSessionID("0123456789abcde"))
+        assertTrue(SessionTokenFile.isValidSessionID(sid))
+    }
+
+    @Test
+    fun staleTemporaryRetryExhaustedIsReplaced() {
+        val dir = dir()
+        retryTempFile(dir).writeBytes("half-written".toByteArray(Charsets.US_ASCII))
+        assertTrue(SessionTokenFile.writeRetryExhausted(dir, sid))
+        assertEquals(sid + "\n", String(retryFile(dir).readBytes(), Charsets.US_ASCII))
+        assertEquals(17, retryFile(dir).length().toInt())
+        assertFalse(retryTempFile(dir).exists())
+    }
 }

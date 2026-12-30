@@ -38,6 +38,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+
+    testOptions {
+        // JVM unit tests exercise Connection's socket/AUTH logic; Android stubs (Log, SystemClock)
+        // return defaults instead of throwing "not mocked". Production code paths are unaffected.
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
