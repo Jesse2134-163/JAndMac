@@ -29,9 +29,9 @@ final class HostProcessTests: XCTestCase {
         let script = """
         IFS= read -r line || exit 1
         printf '%s' "$line" > '\(received.path)'
-        printf '12:34:56.789 TOKEN_LOADED\\n'
+        printf '12:34:56.789 TOKEN_LOADED gen=1\\n'
         IFS= read -r control || exit 1
-        printf '12:34:56.900 TOKEN_%s\\n' "$control"
+        printf '12:34:56.900 TOKEN_%s gen=1\\n' "$control"
         """
         let proc = HostProcess(instanceID: 101)
         let ack = expectation(description: "TOKEN_LOADED ack")
@@ -42,7 +42,7 @@ final class HostProcessTests: XCTestCase {
                   stdout: { line in
                       guard let status = HostStatusParser.parse(line) else { return }
                       lock.lock(); statuses.append(status); lock.unlock()
-                      if status == .tokenLoaded { ack.fulfill() }
+                      if status == .tokenLoaded(generation: 1) { ack.fulfill() }
                   },
                   exit: { _ in done.fulfill() })
 
@@ -54,7 +54,7 @@ final class HostProcessTests: XCTestCase {
 
         XCTAssertEqual(try String(contentsOf: received, encoding: .utf8), token)
         lock.lock(); let seen = statuses; lock.unlock()
-        XCTAssertEqual(seen, [.tokenLoaded, .tokenDelivered])
+        XCTAssertEqual(seen, [.tokenLoaded(generation: 1), .tokenDelivered(generation: 1)])
     }
 
     // 5 + 17: stdin write succeeds but Host never ACKs; stderr flood must not block the Host.
@@ -64,7 +64,7 @@ final class HostProcessTests: XCTestCase {
         printf 'TOKEN_LOADED\\n' >&2
         yes e | head -c 400000 >&2
         IFS= read -r line || exit 1
-        printf '12:00:00.000 TOKEN_LOADED\\n'
+        printf '12:00:00.000 TOKEN_LOADED gen=1\\n'
         IFS= read -r _ || exit 0
         """
         let proc = HostProcess(instanceID: 102)
@@ -76,7 +76,7 @@ final class HostProcessTests: XCTestCase {
         try start(proc, script: script,
                   stdout: { line in
                       lock.lock(); stdoutLines.append(line); lock.unlock()
-                      if HostStatusParser.parse(line) == .tokenLoaded { ack.fulfill() }
+                      if HostStatusParser.parse(line) == .tokenLoaded(generation: 1) { ack.fulfill() }
                   },
                   stderr: { line in
                       lock.lock(); stderrLines.append(line); lock.unlock()
@@ -93,7 +93,7 @@ final class HostProcessTests: XCTestCase {
         let err = stderrLines
         lock.unlock()
         // The stderr TOKEN_LOADED line is never delivered on the stdout channel/parser.
-        XCTAssertEqual(out, ["12:00:00.000 TOKEN_LOADED"])
+        XCTAssertEqual(out, ["12:00:00.000 TOKEN_LOADED gen=1"])
         XCTAssertEqual(err.first, "TOKEN_LOADED")
         XCTAssertGreaterThan(err.count, 100, "stderr must have been drained continuously")
     }
@@ -136,7 +136,7 @@ final class HostProcessTests: XCTestCase {
 
     // 16: stdout EOF after the process exits normally is also reported without hanging.
     func testStdoutEOFOnCleanExit() throws {
-        let script = "printf '12:00:00.000 TOKEN_LOADED\\n'; exit 0"
+        let script = "printf '12:00:00.000 TOKEN_LOADED gen=1\\n'; exit 0"
         let proc = HostProcess(instanceID: 104)
         let eof = expectation(description: "stdout EOF")
         let done = expectation(description: "process exit")
@@ -152,6 +152,6 @@ final class HostProcessTests: XCTestCase {
                   exit: { _ in done.fulfill() })
         wait(for: [eof, done], timeout: 5)
         lock.lock(); let seen = parsed; lock.unlock()
-        XCTAssertEqual(seen, [.tokenLoaded])
+        XCTAssertEqual(seen, [.tokenLoaded(generation: 1)])
     }
 }

@@ -104,12 +104,22 @@ final class Session: ServerDelegate {
     private var removal: DispatchWorkItem?
     private var connected = false
     private var authenticatedConnectionID: UInt64?
+    /// Token generation of the authenticated connection currently owning the session. Captured
+    /// together with `authenticatedConnectionID` on the auth callback and read only on `queue`.
+    /// Never queried from AuthGate, so delayed queue work keeps the identity it was bound to.
+    private var authenticatedTokenGeneration: UInt64?
     private var sessionOnlineAnnounced = false
     private let connectionStateLock = NSLock()
-    private var activeConnectionID: UInt64?
+    /// (connectionID, tokenGeneration) of the currently authenticated connection. Both parts
+    /// must match so a stale disconnect callback cannot tear down a newer connection.
+    private var activeConnection: (id: UInt64, generation: UInt64)?
 
-    init(config: Config) {
+    /// Status line sink for SESSION_* identity lines (defaults to stdout Log; injectable in tests).
+    private let statusLog: (String) -> Void
+
+    init(config: Config, statusLog: ((String) -> Void)? = nil) {
         self.config = config
+        self.statusLog = statusLog ?? { Log.info($0) }
         server = Server(port: config.port)
         display = VirtualDisplay(name: config.name, hiDPI: config.hiDPI, scale: config.scale)
         inputEnabled = config.input
@@ -151,11 +161,14 @@ final class Session: ServerDelegate {
     // MARK: ServerDelegate (called on the reader/control thread)
 
     /// Only called after AUTH succeeded; AUTHENTICATED is not the same as SESSION_ONLINE.
-    func clientAuthenticated(connectionID: UInt64) {
-        setActiveConnection(connectionID)
+    /// `tokenGeneration` is the generation that authenticated this connection and is stored
+    /// with the connection so every later SESSION_* line carries the original identity.
+    func clientAuthenticated(connectionID: UInt64, tokenGeneration: UInt64) {
+        setActiveConnection(connectionID, generation: tokenGeneration)
         queue.async { [self] in
             connected = true
             authenticatedConnectionID = connectionID
+            authenticatedTokenGeneration = tokenGeneration
             sessionOnlineAnnounced = false
             keyframeRequests = 0
             removal?.cancel()
@@ -165,17 +178,21 @@ final class Session: ServerDelegate {
         }
     }
 
-    func clientDisconnected(connectionID: UInt64) {
+    func clientDisconnected(connectionID: UInt64, tokenGeneration: UInt64) {
         // Clear the synchronous generation guard first so stale reader-thread messages are dropped.
-        guard clearActiveConnection(connectionID) else { return }
+        guard clearActiveConnection(connectionID, generation: tokenGeneration) else { return }
         queue.async { [self] in
-            guard authenticatedConnectionID == connectionID else { return }
+            guard authenticatedConnectionID == connectionID,
+                  authenticatedTokenGeneration == tokenGeneration else { return }
             authenticatedConnectionID = nil
+            authenticatedTokenGeneration = nil
             connected = false
             sessionOnlineAnnounced = false
-            Log.info("SESSION_DISCONNECTED")
+            // Delayed queue work logs the identity captured for the closed connection, never the
+            // currently loaded Token generation.
+            statusLog("SESSION_DISCONNECTED gen=\(tokenGeneration) conn=\(connectionID)")
             stopStream()
-            Log.info("SESSION_STOPPED")
+            statusLog("SESSION_STOPPED gen=\(tokenGeneration) conn=\(connectionID)")
             let work = DispatchWorkItem { [self] in
                 guard !connected else { return }
                 Log.info("no reconnect within \(Int(Config.reconnectGraceSeconds)) s: removing display")
@@ -186,20 +203,24 @@ final class Session: ServerDelegate {
         }
     }
 
-    private func setActiveConnection(_ id: UInt64) {
-        connectionStateLock.lock(); activeConnectionID = id; connectionStateLock.unlock()
+    private func setActiveConnection(_ id: UInt64, generation: UInt64) {
+        connectionStateLock.lock()
+        activeConnection = (id, generation)
+        connectionStateLock.unlock()
     }
 
-    private func clearActiveConnection(_ id: UInt64) -> Bool {
+    private func clearActiveConnection(_ id: UInt64, generation: UInt64) -> Bool {
         connectionStateLock.lock(); defer { connectionStateLock.unlock() }
-        guard activeConnectionID == id else { return false }
-        activeConnectionID = nil
+        guard let active = activeConnection, active.id == id, active.generation == generation else {
+            return false
+        }
+        activeConnection = nil
         return true
     }
 
     private func isActiveConnection(_ id: UInt64) -> Bool {
         connectionStateLock.lock(); defer { connectionStateLock.unlock() }
-        return activeConnectionID == id
+        return activeConnection?.id == id
     }
 
     func received(_ message: Incoming, connectionID: UInt64) {
@@ -270,6 +291,11 @@ final class Session: ServerDelegate {
     }
 
     private func startStream() {
+        // Capture the identity of the connection whose HELLO triggered this stream. `hello`/`resize`
+        // run on the serial queue, so these values belong to this connection even if a newer Token
+        // has been loaded on another thread meanwhile.
+        let streamingConnectionID = authenticatedConnectionID
+        let streamingTokenGeneration = authenticatedTokenGeneration
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess() // shows the macOS prompt / adds JAndMac Host to the list
             Log.error("""
@@ -381,8 +407,19 @@ final class Session: ServerDelegate {
         // SESSION_ONLINE only after HELLO + display + stream are all up; AUTHENTICATED is earlier.
         if !sessionOnlineAnnounced {
             sessionOnlineAnnounced = true
-            Log.info("SESSION_ONLINE")
+            announceSessionOnline(connectionID: streamingConnectionID, tokenGeneration: streamingTokenGeneration)
         }
+    }
+
+    /// Emits SESSION_ONLINE with the connection identity captured for this stream. Internal so
+    /// tests can verify delayed announcements keep the original generation after a newer Token
+    /// has been loaded.
+    func announceSessionOnline(connectionID: UInt64?, tokenGeneration: UInt64?) {
+        guard let connectionID, let tokenGeneration else {
+            Log.error("SESSION_ONLINE without authenticated connection identity")
+            return
+        }
+        statusLog("SESSION_ONLINE gen=\(tokenGeneration) conn=\(connectionID)")
     }
 
     private func stopStream() {

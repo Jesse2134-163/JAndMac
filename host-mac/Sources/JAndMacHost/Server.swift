@@ -3,10 +3,12 @@ import Foundation
 
 protocol ServerDelegate: AnyObject {
     /// Called once per TCP connection after a successful AUTH. No callback is delivered for
-    /// unauthenticated or rejected connections.
-    func clientAuthenticated(connectionID: UInt64)
+    /// unauthenticated or rejected connections. `tokenGeneration` is the Host AuthGate Token
+    /// generation that authenticated this connection; it stays fixed for the connection's
+    /// lifetime and is never replaced by a newer generation.
+    func clientAuthenticated(connectionID: UInt64, tokenGeneration: UInt64)
     func received(_ message: Incoming, connectionID: UInt64)
-    func clientDisconnected(connectionID: UInt64)
+    func clientDisconnected(connectionID: UInt64, tokenGeneration: UInt64)
 }
 
 /// TCP server on 127.0.0.1 (reached from the phone through `adb reverse`).
@@ -27,6 +29,7 @@ final class Server {
     private let lock = NSLock()
     private var clientFD: Int32 = -1               // authenticated client only; guarded by lock
     private var clientConnectionID: UInt64 = 0     // guarded by lock
+    private var clientTokenGeneration: UInt64 = 0  // Token generation bound to clientFD; guarded by lock
     private var authFD: Int32 = -1                 // current auth-slot connection; guarded by lock
     private var authConnectionID: UInt64 = 0       // guarded by lock
     private var rejectOnlyActive = 0               // guarded by lock (max 2 concurrent)
@@ -103,14 +106,14 @@ final class Server {
         gate.invalidate(now: clock())
         drainPendingConnectionsLocked()
         lock.lock()
-        let afd = authFD, cfd = clientFD, cid = clientConnectionID
+        let afd = authFD, cfd = clientFD, cid = clientConnectionID, cgen = clientTokenGeneration
         authFD = -1; authConnectionID = 0
-        clientFD = -1; clientConnectionID = 0
+        clientFD = -1; clientConnectionID = 0; clientTokenGeneration = 0
         // shutdown under `lock` so an owner thread cannot close and reuse the fd before this runs.
         if afd >= 0 { shutdown(afd, SHUT_RDWR) }
         if cfd >= 0 { shutdown(cfd, SHUT_RDWR) }
         lock.unlock()
-        if cfd >= 0 { delegate?.clientDisconnected(connectionID: cid) }
+        if cfd >= 0 { delegate?.clientDisconnected(connectionID: cid, tokenGeneration: cgen) }
         transitionLock.unlock()
     }
 
@@ -380,7 +383,7 @@ final class Server {
     /// Returns true when the connection was committed (caller then starts readLoop).
     private func handleAuthenticated(fd: Int32, connectionID: UInt64) -> Bool {
         transitionLock.lock()
-        guard gate.commitBinding(connectionID: connectionID) else {
+        guard let tokenGeneration = gate.commitBinding(connectionID: connectionID) else {
             // Token was invalidated/replaced after AUTH parsing but before Server binding.
             haltUncommittedAuthConnection(fd: fd, connectionID: connectionID)
             transitionLock.unlock()
@@ -394,24 +397,30 @@ final class Server {
             authConnectionID = 0
         }
         // Defensive: detach any stale bound fd before flushing queued writes so old-generation
-        // frames cannot be written to the new connection.
+        // frames cannot be written to the new connection. The stale connection's own token
+        // generation is captured here, never replaced with the new generation.
         let staleFD = clientFD
         let staleID = clientConnectionID
+        let staleGeneration = clientTokenGeneration
         clientFD = -1
         clientConnectionID = 0
+        clientTokenGeneration = 0
         lock.unlock()
         if staleFD >= 0 { shutdown(staleFD, SHUT_RDWR) }
         writeQueue.sync {}
-        if staleFD >= 0 { delegate?.clientDisconnected(connectionID: staleID) }
+        if staleFD >= 0 {
+            delegate?.clientDisconnected(connectionID: staleID, tokenGeneration: staleGeneration)
+        }
         lock.lock()
         clientFD = fd
         clientConnectionID = connectionID
+        clientTokenGeneration = tokenGeneration
         queuedFrames = 0
         lock.unlock()
         var timeout = timeval(tv_sec: Config.linkTimeoutSeconds, tv_usec: 0) // silent 3 s → dead link
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         Log.info("phone authenticated (connection \(connectionID))")
-        delegate?.clientAuthenticated(connectionID: connectionID)
+        delegate?.clientAuthenticated(connectionID: connectionID, tokenGeneration: tokenGeneration)
         drainPendingConnectionsLocked()
         transitionLock.unlock()
         return true
@@ -449,6 +458,7 @@ final class Server {
         lock.lock()
         let afd = authConnectionID == id ? authFD : -1
         let cfd = clientConnectionID == id ? clientFD : -1
+        let cgen = clientConnectionID == id ? clientTokenGeneration : 0
         if afd >= 0 {
             authFD = -1
             authConnectionID = 0
@@ -457,10 +467,11 @@ final class Server {
         if cfd >= 0 {
             clientFD = -1
             clientConnectionID = 0
+            clientTokenGeneration = 0
             shutdown(cfd, SHUT_RDWR)
         }
         lock.unlock()
-        if cfd >= 0 { delegate?.clientDisconnected(connectionID: id) }
+        if cfd >= 0 { delegate?.clientDisconnected(connectionID: id, tokenGeneration: cgen) }
     }
 
     // MARK: Authenticated reader
@@ -502,9 +513,11 @@ final class Server {
         let effect = gate.connectionClosed(connectionID: connectionID, now: clock())
         lock.lock()
         let wasBound = clientFD == fd && clientConnectionID == connectionID
+        let boundGeneration = wasBound ? clientTokenGeneration : 0
         if wasBound {
             clientFD = -1
             clientConnectionID = 0
+            clientTokenGeneration = 0
         }
         lock.unlock()
         transitionLock.unlock()
@@ -513,7 +526,7 @@ final class Server {
         close(fd)
         if effect == .boundInvalidated {
             Log.info("phone disconnected: \(reason)")
-            delegate?.clientDisconnected(connectionID: connectionID)
+            delegate?.clientDisconnected(connectionID: connectionID, tokenGeneration: boundGeneration)
         } else {
             Log.info("connection \(connectionID) closed: \(reason)")
         }

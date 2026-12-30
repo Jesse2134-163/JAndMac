@@ -286,7 +286,7 @@ final class RealHostRedeliveryTests: XCTestCase {
                 // current attempt so the state machine emits DELIVERED to the real Host.
                 let status = HostStatusParser.parse(line)
                 var actions = auth.handleStdoutLine(line, hostInstanceID: proc.instanceID, now: GuiClock.now())
-                if status == .tokenLoaded, let current = auth.currentAttempt {
+                if case .tokenLoaded = status, let current = auth.currentAttempt {
                     actions += auth.handleAndroidAck(sessionID: current.sessionID,
                                                      generation: current.generation,
                                                      hostInstanceID: proc.instanceID,

@@ -6,7 +6,9 @@ import XCTest
 final class SpySessionDelegate: ServerDelegate {
     private let lock = NSLock()
     private var authenticatedIDs: [UInt64] = []
+    private var authenticatedGenerations: [UInt64: UInt64] = [:]
     private var disconnectedIDs: [UInt64] = []
+    private var disconnectedGenerations: [UInt64: UInt64] = [:]
     private var hellos = 0
     private var pings = 0
     private var touches = 0
@@ -16,9 +18,10 @@ final class SpySessionDelegate: ServerDelegate {
     private(set) var encoderCreateAttempts = 0
     private(set) var inputInjectAttempts = 0
 
-    func clientAuthenticated(connectionID: UInt64) {
+    func clientAuthenticated(connectionID: UInt64, tokenGeneration: UInt64) {
         lock.lock()
         authenticatedIDs.append(connectionID)
+        authenticatedGenerations[connectionID] = tokenGeneration
         sessionStarts += 1
         let callback = onAuth
         lock.unlock()
@@ -41,9 +44,10 @@ final class SpySessionDelegate: ServerDelegate {
         lock.unlock()
     }
 
-    func clientDisconnected(connectionID: UInt64) {
+    func clientDisconnected(connectionID: UInt64, tokenGeneration: UInt64) {
         lock.lock()
         disconnectedIDs.append(connectionID)
+        disconnectedGenerations[connectionID] = tokenGeneration
         lock.unlock()
     }
 
@@ -51,6 +55,12 @@ final class SpySessionDelegate: ServerDelegate {
     var authIDs: [UInt64] { lock.lock(); defer { lock.unlock() }; return authenticatedIDs }
     var disconnectCount: Int { lock.lock(); defer { lock.unlock() }; return disconnectedIDs.count }
     var disconnectIDs: [UInt64] { lock.lock(); defer { lock.unlock() }; return disconnectedIDs }
+    func authGeneration(for connectionID: UInt64) -> UInt64? {
+        lock.lock(); defer { lock.unlock() }; return authenticatedGenerations[connectionID]
+    }
+    func disconnectGeneration(for connectionID: UInt64) -> UInt64? {
+        lock.lock(); defer { lock.unlock() }; return disconnectedGenerations[connectionID]
+    }
     var helloCount: Int { lock.lock(); defer { lock.unlock() }; return hellos }
     var pingCount: Int { lock.lock(); defer { lock.unlock() }; return pings }
     var touchCount: Int { lock.lock(); defer { lock.unlock() }; return touches }
@@ -206,8 +216,8 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertFalse(server.hasClient)
         XCTAssertEqual(server.tokenState, .delivered)
         XCTAssertEqual(server.tokenFailureCount, 0)
-        XCTAssertFalse(status.contains("AUTH_OK"))
-        XCTAssertFalse(status.contains("SESSION_ONLINE"))
+        XCTAssertFalse(status.lines.contains { $0.hasPrefix("AUTH_OK ") })
+        XCTAssertFalse(status.contains("SESSION_ONLINE gen=1 conn=1"))
 
         // Unauthenticated TOUCH must not reach InputInjector / Session.
         let touchFD = connect(port: server.boundPort)
@@ -271,7 +281,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 })
         XCTAssertTrue(server.hasClient)
         XCTAssertEqual(server.tokenState, .authenticated)
-        XCTAssertTrue(status.contains("AUTH_OK"))
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_OK ") })
         XCTAssertFalse(status.lines.joined().contains(hexLine(tokenA)))
         XCTAssertFalse(status.lines.joined().contains(hexLine(tokenA).uppercased()))
         // AUTH_OK is stdout-only; it must not appear as bytes on the TCP connection.
@@ -288,7 +298,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         clientFDs.removeAll { $0 == fd }
         XCTAssertTrue(waitUntil { spy.disconnectCount == 1 && !server.hasClient })
         XCTAssertEqual(server.tokenState, .invalidated)
-        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED gen=1"))
     }
 
     func testWrongTokenThreeTimesOverSocketInvalidates() throws {
@@ -307,12 +317,12 @@ final class AuthServerIntegrationTests: XCTestCase {
                 XCTAssertEqual(server.tokenState, .delivered)
             } else {
                 XCTAssertEqual(server.tokenState, .invalidated)
-                XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+                XCTAssertTrue(status.contains("TOKEN_INVALIDATED gen=1"))
             }
         }
-        XCTAssertTrue(status.contains("AUTH_FAILED attempts=1/3"))
-        XCTAssertTrue(status.contains("AUTH_FAILED attempts=2/3"))
-        XCTAssertTrue(status.contains("AUTH_FAILED attempts=3/3"))
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_FAILED attempts=1/3 ") })
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_FAILED attempts=2/3 ") })
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_FAILED attempts=3/3 ") })
         // Correct Token is now rejected without being compared/counted.
         let after = connect(port: server.boundPort)
         let err = readError(after)
@@ -348,7 +358,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         let lateErr = readError(later)
         XCTAssertEqual(lateErr?.code, ProtocolErrorCode.authFailed.rawValue)
         XCTAssertTrue(waitForEOF(later))
-        XCTAssertEqual(status.count("AUTH_IN_PROGRESS"), 1)
+        XCTAssertEqual(status.lines.filter { $0.hasPrefix("AUTH_IN_PROGRESS ") }.count, 1)
         XCTAssertTrue(server.hasClient)
         XCTAssertEqual(server.tokenState, .authenticated)
         // Main connection still works.
@@ -374,7 +384,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertTrue(waitForEOF(main))
         XCTAssertTrue(waitUntil { server.tokenState == .delivered && server.authSlotConnectionID == nil })
         XCTAssertEqual(server.tokenFailureCount, 0)
-        XCTAssertTrue(status.contains("AUTH_TIMEOUT"))
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_TIMEOUT ") })
         XCTAssertTrue(spy.authIDs.isEmpty)
 
         let competitor = connect(port: server.boundPort)
@@ -405,7 +415,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertTrue(waitForEOF(fd))
         XCTAssertTrue(waitUntil { server.tokenState == .delivered && server.authSlotConnectionID == nil })
         XCTAssertEqual(server.tokenFailureCount, 0)
-        XCTAssertTrue(status.contains("AUTH_TIMEOUT"))
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_TIMEOUT ") })
         XCTAssertTrue(spy.authIDs.isEmpty)
     }
 
@@ -416,7 +426,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         let (server, spy, status) = try startServer(timeouts: timeouts)
         XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
         server.markTokenDelivered()
-        XCTAssertTrue(waitUntil { status.contains("AUTH_TOKEN_EXPIRED") })
+        XCTAssertTrue(waitUntil { status.contains("AUTH_TOKEN_EXPIRED gen=1") })
         XCTAssertEqual(server.tokenState, .invalidated)
         let fd = connect(port: server.boundPort)
         let err = readError(fd)
@@ -443,8 +453,8 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
         XCTAssertFalse(server.hasClient)
         XCTAssertTrue(waitForEOF(oldFD))
-        XCTAssertTrue(status.contains("TOKEN_LOADED"))
-        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+        XCTAssertTrue(status.contains("TOKEN_LOADED gen=1"))
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED gen=1"))
 
         server.markTokenDelivered()
         let newFD = connect(port: server.boundPort)
@@ -454,7 +464,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertNotEqual(spy.authIDs[1], oldConnectionID)
         XCTAssertEqual(server.tokenState, .authenticated)
         XCTAssertTrue(server.hasClient)
-        XCTAssertTrue(status.lines.joined().contains("AUTH_OK"))
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_OK ") })
         XCTAssertFalse(status.lines.joined().contains(hexLine(tokenB)))
     }
 
@@ -530,7 +540,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertEqual(spy.authCount, 0, "old Token connection must not enter Session")
         XCTAssertEqual(spy.helloCount, 0)
         XCTAssertFalse(server.hasClient)
-        XCTAssertFalse(status.contains("AUTH_OK"), "no AUTH_OK for an aborted pre-binding connection")
+        XCTAssertFalse(status.lines.contains { $0.hasPrefix("AUTH_OK ") }, "no AUTH_OK for an aborted pre-binding connection")
         Darwin.close(oldFD)
         clientFDs.removeAll { $0 == oldFD }
 
@@ -541,8 +551,8 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertEqual(spy.authIDs, [2], "new Token connection gets its own connectionID")
         XCTAssertEqual(server.tokenState, .authenticated)
         XCTAssertTrue(server.hasClient)
-        XCTAssertEqual(status.count("AUTH_OK"), 1)
-        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+        XCTAssertEqual(status.lines.filter { $0.hasPrefix("AUTH_OK ") }.count, 1)
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED gen=1"))
         let joined = status.lines.joined()
         XCTAssertFalse(joined.contains(hexLine(tokenA)))
         XCTAssertFalse(joined.contains(hexLine(tokenB)))
@@ -590,7 +600,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertEqual(observed.lines, ["authenticated", "hasClient=true"])
         XCTAssertEqual(server.tokenState, .invalidated)
         XCTAssertFalse(server.hasClient)
-        XCTAssertTrue(status.contains("AUTH_OK"))
+        XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_OK ") })
     }
 
     /// INVALIDATE after clientFD is already bound and HELLO reached Session: close the socket,
@@ -614,7 +624,7 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertEqual(spy.disconnectCount, 1, "clientDisconnected must fire exactly once")
         Darwin.close(fd)
         clientFDs.removeAll { $0 == fd }
-        XCTAssertTrue(status.contains("TOKEN_INVALIDATED"))
+        XCTAssertTrue(status.contains("TOKEN_INVALIDATED gen=1"))
     }
 
     /// Repeatedly races AUTH success against INVALIDATE with a barrier. Both legal outcomes are
@@ -693,5 +703,43 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertEqual(Set(disconnectIDs).count, disconnectIDs.count, "no duplicate clientDisconnected")
         XCTAssertTrue(disconnectIDs.allSatisfy { authIDs.contains($0) })
         XCTAssertEqual(authIDs, authIDs.sorted(), "connectionIDs stay monotonic across generations")
+    }
+
+    func testConnectionIdentityIsPreservedAcrossTokenReplacementAndDisconnect() throws {
+        let (server, spy, status) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        let oldFD = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(oldFD, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 })
+        let oldID = try XCTUnwrap(spy.authIDs.first)
+        XCTAssertEqual(spy.authGeneration(for: oldID), 1)
+        XCTAssertTrue(status.lines.contains("AUTH_OK gen=1 conn=\(oldID)"))
+
+        // Replace with Token B (generation 2). The old bound connection is closed; the
+        // delegate must receive the old connection's own generation, not the new one.
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenB)))
+        XCTAssertEqual(server.tokenGeneration, 2)
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.disconnectIDs.first, oldID)
+        XCTAssertEqual(spy.disconnectGeneration(for: oldID), 1)
+        Darwin.close(oldFD)
+        clientFDs.removeAll { $0 == oldFD }
+
+        server.markTokenDelivered()
+        let newFD = connect(port: server.boundPort)
+        XCTAssertTrue(sendAll(newFD, authMessage(tokenB) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 2 && spy.helloCount == 2 })
+        let newID = spy.authIDs[1]
+        XCTAssertGreaterThan(newID, oldID)
+        XCTAssertEqual(spy.authGeneration(for: newID), 2)
+        XCTAssertTrue(status.lines.contains("AUTH_OK gen=2 conn=\(newID)"))
+        XCTAssertFalse(status.lines.contains("AUTH_OK gen=2 conn=\(oldID)"))
+
+        Darwin.close(newFD)
+        clientFDs.removeAll { $0 == newFD }
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 2 })
+        XCTAssertEqual(spy.disconnectGeneration(for: newID), 2)
+        XCTAssertEqual(spy.disconnectGeneration(for: oldID), 1)
     }
 }

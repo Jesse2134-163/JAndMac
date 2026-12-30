@@ -400,7 +400,7 @@ final class SessionTokenDeliveryTests: XCTestCase {
         let attempt = try session.activateToken(generation: generation, now: 10).get()
         XCTAssertEqual(session.hostStarted(generation: generation, hostInstanceID: 4, now: 11),
                        [.writeTokenLine(attempt.token.hex)])
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 4, now: 12), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 4, now: 12), [])
         XCTAssertEqual(session.currentState, .awaitingAndroidAck)
 
         // An old ACK (previous sessionID) must not be accepted for the new session.

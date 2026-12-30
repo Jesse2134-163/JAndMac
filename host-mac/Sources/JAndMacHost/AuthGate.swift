@@ -133,7 +133,7 @@ final class AuthGate {
         authSlotID = nil
         authDeadline = 0
         boundConnectionID = nil
-        emitLine("TOKEN_LOADED")
+        emitLine("TOKEN_LOADED gen=\(generation)")
         return .loaded(generation: generation)
     }
 
@@ -144,7 +144,7 @@ final class AuthGate {
         _ = expireLocked(now: now)
         guard state == .created else { return }
         state = .delivered
-        emitLine("TOKEN_DELIVERED")
+        emitLine("TOKEN_DELIVERED gen=\(generation)")
     }
 
     /// Explicit invalidation (GUI stop / stdin EOF). Also used by Server.stop().
@@ -160,12 +160,12 @@ final class AuthGate {
     /// connection-transition lock (the same lock held around every invalidation/replacement and
     /// its pending-close drain) so this check and the subsequent clientFD install cannot be
     /// interleaved by INVALIDATE or Token replacement.
-    func commitBinding(connectionID: UInt64) -> Bool {
+    func commitBinding(connectionID: UInt64) -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
-        guard state == .authenticated, boundConnectionID == connectionID else { return false }
-        emitLine("AUTH_OK")
-        return true
+        guard state == .authenticated, boundConnectionID == connectionID else { return nil }
+        emitLine("AUTH_OK gen=\(generation) conn=\(connectionID)")
+        return generation
     }
 
     // MARK: Connection lifecycle
@@ -176,7 +176,7 @@ final class AuthGate {
         _ = expireLocked(now: now)
         nextConnectionID &+= 1
         let cid = nextConnectionID
-        emitLine("TCP_CONNECTED")
+        emitLine("TCP_CONNECTED conn=\(cid)")
         switch state {
         case .none, .created:
             return AuthAcceptDecision(connectionID: cid, beginAuth: false, deadline: nil, rejectError: nil)
@@ -187,10 +187,10 @@ final class AuthGate {
             authSlotID = cid
             authDeadline = now + timeouts.authTimeout
             clearAuthBufferLocked()
-            emitLine("AUTHENTICATING")
+            emitLine("AUTHENTICATING gen=\(generation) conn=\(cid)")
             return AuthAcceptDecision(connectionID: cid, beginAuth: true, deadline: authDeadline, rejectError: nil)
         case .authenticating:
-            emitLine("AUTH_IN_PROGRESS")
+            emitLine("AUTH_IN_PROGRESS gen=\(generation) conn=\(cid)")
             return AuthAcceptDecision(connectionID: cid, beginAuth: false, deadline: nil, rejectError: .authInProgress)
         }
     }
@@ -257,7 +257,7 @@ final class AuthGate {
             // Token is consumed immediately and must not remain in memory.
             for i in tokenBytes.indices { tokenBytes[i] = 0 }
             tokenBytes.removeAll(keepingCapacity: false)
-            if reportAuthOK { emitLine("AUTH_OK") }
+            if reportAuthOK { emitLine("AUTH_OK gen=\(generation) conn=\(connectionID)") }
             return .authenticated(connectionID: connectionID, leftover: leftover)
         }
 
@@ -265,7 +265,7 @@ final class AuthGate {
         failureCount += 1
         let attempts = failureCount
         releaseSlotLocked()
-        emitLine("AUTH_FAILED attempts=\(attempts)/\(timeouts.maxFailures)")
+        emitLine("AUTH_FAILED attempts=\(attempts)/\(timeouts.maxFailures) gen=\(generation) conn=\(connectionID)")
         if attempts >= timeouts.maxFailures {
             invalidateLocked(reason: .tooManyFailures)
         }
@@ -289,7 +289,7 @@ final class AuthGate {
             return .errorAndClose(.authFailed, "auth failed")
         }
         releaseSlotLocked()
-        emitLine("AUTH_TIMEOUT")
+        emitLine("AUTH_TIMEOUT gen=\(generation) conn=\(connectionID)")
         return .errorAndClose(.authTimeout, "auth timeout")
     }
 
@@ -359,7 +359,7 @@ final class AuthGate {
         zeroTokenLocked()
         boundConnectionID = nil
         state = .invalidated
-        emitLine("AUTH_TOKEN_EXPIRED")
+        emitLine("AUTH_TOKEN_EXPIRED gen=\(generation)")
         return true
     }
 
@@ -386,7 +386,7 @@ final class AuthGate {
         state = .invalidated
         switch reason {
         case .tooManyFailures, .replaced, .explicit, .boundDisconnected:
-            emitLine("TOKEN_INVALIDATED")
+            emitLine("TOKEN_INVALIDATED gen=\(generation)")
         }
     }
 

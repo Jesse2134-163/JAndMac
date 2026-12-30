@@ -98,55 +98,117 @@ enum GuiAuthState: Equatable {
 }
 
 /// Internal Host stdout status events. `AUTH_OK` is NOT `SESSION_ONLINE`.
+/// Every Token-lifecycle event carries the Host AuthGate `tokenGeneration` (`gen`); every
+/// connection/session event also carries the TCP `connectionID` (`conn`). Host generation and
+/// GUI generation are unrelated counters and must never be compared numerically.
 enum HostStatus: Equatable {
-    case tcpConnected
-    case tokenLoaded
+    case tcpConnected(connectionID: UInt64)
+    case tokenLoaded(generation: UInt64)
     case tokenInvalid
-    case tokenDelivered
-    case authenticating
-    case authOK
-    case authFailed(attempts: Int)
-    case authTimeout
-    case authInProgress
-    case tokenInvalidated
-    case authTokenExpired
-    case sessionOnline
-    case sessionDisconnected
-    case sessionStopped
+    case tokenDelivered(generation: UInt64)
+    case authenticating(generation: UInt64, connectionID: UInt64)
+    case authOK(generation: UInt64, connectionID: UInt64)
+    case authFailed(attempts: Int, generation: UInt64, connectionID: UInt64)
+    case authTimeout(generation: UInt64, connectionID: UInt64)
+    case authInProgress(generation: UInt64, connectionID: UInt64)
+    case tokenInvalidated(generation: UInt64)
+    case authTokenExpired(generation: UInt64)
+    case sessionOnline(generation: UInt64, connectionID: UInt64)
+    case sessionDisconnected(generation: UInt64, connectionID: UInt64)
+    case sessionStopped(generation: UInt64, connectionID: UInt64)
 }
 
 enum HostStatusParser {
-    /// Accepts the current Host stdout format (`HH:mm:ss.SSS <message>` from Log.info) as well as
-    /// the bare message (tests / injected statusLog). Ordinary log lines never match.
+    /// Parses the Host stdout status format (`HH:mm:ss.SSS <message>` from Log.info or the bare
+    /// message from tests/injected statusLog). The `gen`/`conn` identity fields are mandatory:
+    /// a line without them is invalid and returns nil (no legacy fallback). Ordinary log lines
+    /// never match. Token/session secret material never appears in these lines.
     static func parse(_ rawLine: String) -> HostStatus? {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawLine.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty else { return nil }
         let message = stripTimestampPrefix(trimmed)
-        switch message {
-        case "TCP_CONNECTED": return .tcpConnected
-        case "TOKEN_LOADED": return .tokenLoaded
-        case "TOKEN_INVALID": return .tokenInvalid
-        case "TOKEN_DELIVERED": return .tokenDelivered
-        case "AUTHENTICATING": return .authenticating
-        case "AUTH_OK": return .authOK
-        case "AUTH_TIMEOUT": return .authTimeout
-        case "AUTH_IN_PROGRESS": return .authInProgress
-        case "TOKEN_INVALIDATED": return .tokenInvalidated
-        case "AUTH_TOKEN_EXPIRED": return .authTokenExpired
-        case "SESSION_ONLINE": return .sessionOnline
-        case "SESSION_DISCONNECTED": return .sessionDisconnected
-        case "SESSION_STOPPED": return .sessionStopped
+        let tokens = message.split(separator: " ", omittingEmptySubsequences: false)
+        guard let kind = tokens.first else { return nil }
+        switch kind {
+        case "TCP_CONNECTED":
+            guard tokens.count == 2, let conn = field(tokens[1], "conn") else { return nil }
+            return .tcpConnected(connectionID: conn)
+        case "TOKEN_LOADED":
+            guard tokens.count == 2, let gen = field(tokens[1], "gen") else { return nil }
+            return .tokenLoaded(generation: gen)
+        case "TOKEN_INVALID":
+            guard tokens.count == 1 else { return nil }
+            return .tokenInvalid
+        case "TOKEN_DELIVERED":
+            guard tokens.count == 2, let gen = field(tokens[1], "gen") else { return nil }
+            return .tokenDelivered(generation: gen)
+        case "AUTHENTICATING":
+            guard tokens.count == 3, let gen = field(tokens[1], "gen"),
+                  let conn = field(tokens[2], "conn") else { return nil }
+            return .authenticating(generation: gen, connectionID: conn)
+        case "AUTH_OK":
+            guard tokens.count == 3, let gen = field(tokens[1], "gen"),
+                  let conn = field(tokens[2], "conn") else { return nil }
+            return .authOK(generation: gen, connectionID: conn)
+        case "AUTH_TIMEOUT":
+            guard tokens.count == 3, let gen = field(tokens[1], "gen"),
+                  let conn = field(tokens[2], "conn") else { return nil }
+            return .authTimeout(generation: gen, connectionID: conn)
+        case "AUTH_IN_PROGRESS":
+            guard tokens.count == 3, let gen = field(tokens[1], "gen"),
+                  let conn = field(tokens[2], "conn") else { return nil }
+            return .authInProgress(generation: gen, connectionID: conn)
+        case "TOKEN_INVALIDATED":
+            guard tokens.count == 2, let gen = field(tokens[1], "gen") else { return nil }
+            return .tokenInvalidated(generation: gen)
+        case "AUTH_TOKEN_EXPIRED":
+            guard tokens.count == 2, let gen = field(tokens[1], "gen") else { return nil }
+            return .authTokenExpired(generation: gen)
+        case "SESSION_ONLINE":
+            guard tokens.count == 3, let gen = field(tokens[1], "gen"),
+                  let conn = field(tokens[2], "conn") else { return nil }
+            return .sessionOnline(generation: gen, connectionID: conn)
+        case "SESSION_DISCONNECTED":
+            guard tokens.count == 3, let gen = field(tokens[1], "gen"),
+                  let conn = field(tokens[2], "conn") else { return nil }
+            return .sessionDisconnected(generation: gen, connectionID: conn)
+        case "SESSION_STOPPED":
+            guard tokens.count == 3, let gen = field(tokens[1], "gen"),
+                  let conn = field(tokens[2], "conn") else { return nil }
+            return .sessionStopped(generation: gen, connectionID: conn)
+        case "AUTH_FAILED":
+            guard tokens.count == 4,
+                  tokens[1].hasPrefix("attempts="),
+                  let attempts = parseAttempts(tokens[1].dropFirst("attempts=".count)),
+                  let gen = field(tokens[2], "gen"),
+                  let conn = field(tokens[3], "conn") else { return nil }
+            return .authFailed(attempts: attempts, generation: gen, connectionID: conn)
         default:
-            let prefix = "AUTH_FAILED attempts="
-            if message.hasPrefix(prefix) {
-                let rest = message.dropFirst(prefix.count)
-                let parts = rest.split(separator: "/", omittingEmptySubsequences: false)
-                if parts.count == 2, let n = Int(parts[0]), let max = Int(parts[1]), max > 0, n >= 1, n <= max {
-                    return .authFailed(attempts: n)
-                }
-            }
             return nil
         }
+    }
+
+    /// Strict `<key>=<positive decimal>` field parser (no sign, no whitespace, no overflow).
+    private static func field(_ token: Substring, _ key: String) -> UInt64? {
+        let prefix = key + "="
+        guard token.hasPrefix(prefix) else { return nil }
+        let value = token.dropFirst(prefix.count)
+        return parsePositiveUInt(value)
+    }
+
+    private static func parsePositiveUInt(_ value: Substring) -> UInt64? {
+        guard !value.isEmpty, value.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let n = UInt64(value), n > 0 else { return nil }
+        return n
+    }
+
+    /// `n/m` with 1 <= n <= m.
+    private static func parseAttempts(_ value: Substring) -> Int? {
+        let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let n = parsePositiveUInt(parts[0]),
+              let max = parsePositiveUInt(parts[1]), n <= max,
+              let nInt = Int(exactly: n) else { return nil }
+        return nInt
     }
 
     private static func stripTimestampPrefix(_ line: String) -> String {
@@ -210,6 +272,15 @@ final class GuiAuthSession {
     private var sessionOnlineDeadline: Double?
     /// Per-start() budget: at most one Token redelivery, never reset by generation updates.
     private var redeliveryUsed = false
+    /// Host AuthGate Token generation bound to the current attempt when its `TOKEN_LOADED`
+    /// arrives. Unrelated to the GUI `generation` counter.
+    private var hostTokenGeneration: UInt64?
+    /// Highest Host Token generation already bound during this start()/Host process. A delayed
+    /// `TOKEN_LOADED` from an older Host generation is never bound to a newer attempt.
+    private var lastBoundHostGeneration: UInt64 = 0
+    /// TCP connection accepted for this attempt (from AUTHENTICATING/AUTH_OK). Every later
+    /// connection/session event of the attempt must match it.
+    private var acceptedConnectionID: UInt64?
 
     init(timeouts: GuiAuthTimeouts = .frozen) {
         self.timeouts = timeouts
@@ -218,6 +289,8 @@ final class GuiAuthSession {
     var currentState: GuiAuthState { lock.lock(); defer { lock.unlock() }; return state }
     var currentGeneration: Int { lock.lock(); defer { lock.unlock() }; return generation }
     var currentAttempt: TokenAttempt? { lock.lock(); defer { lock.unlock() }; return attempt }
+    var currentHostTokenGeneration: UInt64? { lock.lock(); defer { lock.unlock() }; return hostTokenGeneration }
+    var currentAcceptedConnectionID: UInt64? { lock.lock(); defer { lock.unlock() }; return acceptedConnectionID }
     var isActive: Bool {
         lock.lock(); defer { lock.unlock() }
         switch state {
@@ -246,6 +319,8 @@ final class GuiAuthSession {
         ttlDeadline = nil
         sessionOnlineDeadline = nil
         redeliveryUsed = false
+        // A new start() launches a new Host process whose AuthGate generation starts over.
+        lastBoundHostGeneration = 0
         state = .preparing
         return generation
     }
@@ -322,47 +397,92 @@ final class GuiAuthSession {
         switch status {
         case .tcpConnected, .tokenInvalid, .tokenDelivered, .tokenInvalidated, .sessionStopped:
             return []
-        case .tokenLoaded:
+        case .tokenLoaded(let tokenGen):
             // Host load ACK only: the Token is loaded on the Host, but DELIVERED must wait until
             // Android has read/deleted its Token file and written a matching ACK. Duplicates are
-            // idempotent and never re-send anything.
+            // idempotent and never re-send anything. Only a TOKEN_LOADED newer than every Host
+            // generation already bound in this start() can bind to the current attempt; a stale
+            // line from an old attempt/token is ignored.
             guard state == .deliveringToken else { return [] }
+            guard tokenGen > lastBoundHostGeneration else { return [] }
+            hostTokenGeneration = tokenGen
+            lastBoundHostGeneration = tokenGen
+            acceptedConnectionID = nil
             deliveryDeadline = nil
             androidAckDeadline = nil
             state = .awaitingAndroidAck
             return []
-        case .authenticating:
-            // Token must already be delivered before AUTHENTICATING is accepted.
-            guard state == .tokenDelivered else { return [] }
+        case .authenticating(let tokenGen, let conn):
+            // Token must already be delivered before AUTHENTICATING is accepted, and the event
+            // must belong to the Host token generation and connection accepted for this attempt.
+            guard matchesHostGenerationLocked(tokenGen), state == .tokenDelivered,
+                  connectionMatchesLocked(conn, bindIfUnset: true) else { return [] }
             state = .authenticating
             return []
-        case .authOK:
-            // AUTH_OK only advances to authenticated; never to sessionOnline/running.
-            guard state == .tokenDelivered || state == .authenticating else { return [] }
+        case .authOK(let tokenGen, let conn):
+            // AUTH_OK only advances to authenticated; never to sessionOnline/running. Old
+            // generation or old connection events cannot authenticate the new attempt.
+            guard matchesHostGenerationLocked(tokenGen),
+                  state == .tokenDelivered || state == .authenticating,
+                  connectionMatchesLocked(conn, bindIfUnset: true) else { return [] }
             state = .authenticated
             ttlDeadline = nil
             return []
-        case .sessionOnline:
-            guard state == .authenticated else { return [] }
+        case .sessionOnline(let tokenGen, let conn):
+            guard matchesHostGenerationLocked(tokenGen), state == .authenticated,
+                  let accepted = acceptedConnectionID, accepted == conn else { return [] }
             state = .sessionOnline
             sessionOnlineDeadline = nil
             return []
-        case .authInProgress:
-            // Log-only: never invalidate the Token or consume the redelivery budget.
+        case .authInProgress(let tokenGen, _):
+            // Log-only: never invalidate the Token or consume the redelivery budget. Still must
+            // belong to this attempt's Host token generation; old-generation lines are dropped.
+            guard matchesHostGenerationLocked(tokenGen) else { return [] }
             return []
-        case .authFailed:
-            guard state == .tokenDelivered || state == .authenticating else { return [] }
+        case .authFailed(let attempts, let tokenGen, let conn):
+            _ = attempts
+            guard matchesHostGenerationLocked(tokenGen),
+                  connectionMatchesIfAcceptedLocked(conn),
+                  state == .tokenDelivered || state == .authenticating else { return [] }
             return redeliverOrFailLocked(reason: "认证失败", now: now)
-        case .authTimeout:
-            guard state == .tokenDelivered || state == .authenticating else { return [] }
+        case .authTimeout(let tokenGen, let conn):
+            guard matchesHostGenerationLocked(tokenGen),
+                  connectionMatchesIfAcceptedLocked(conn),
+                  state == .tokenDelivered || state == .authenticating else { return [] }
             return redeliverOrFailLocked(reason: "认证超时", now: now)
-        case .sessionDisconnected:
-            guard state == .sessionOnline || state == .authenticated else { return [] }
+        case .sessionDisconnected(let tokenGen, let conn):
+            guard matchesHostGenerationLocked(tokenGen),
+                  let accepted = acceptedConnectionID, accepted == conn,
+                  state == .sessionOnline || state == .authenticated else { return [] }
             return redeliverOrFailLocked(reason: "会话已断开", now: now)
-        case .authTokenExpired:
-            guard isTokenLifecycleState else { return [] }
+        case .authTokenExpired(let tokenGen):
+            guard matchesHostGenerationLocked(tokenGen), isTokenLifecycleState else { return [] }
             return failLocked(reason: "会话凭据已过期", now: now)
         }
+    }
+
+    /// True only when the event's Host Token generation is the one bound to the current attempt.
+    private func matchesHostGenerationLocked(_ tokenGen: UInt64) -> Bool {
+        guard let bound = hostTokenGeneration else { return false }
+        return bound == tokenGen
+    }
+
+    /// Connection events must match the connection accepted for this attempt. The first
+    /// AUTHENTICATING/AUTH_OK may bind the accepted connection; later events must match it.
+    private func connectionMatchesLocked(_ conn: UInt64, bindIfUnset: Bool) -> Bool {
+        if let accepted = acceptedConnectionID { return accepted == conn }
+        if bindIfUnset {
+            acceptedConnectionID = conn
+            return true
+        }
+        return false
+    }
+
+    /// Failed/timeout auth events must match an already accepted connection if one exists;
+    /// they never bind the accepted connection themselves.
+    private func connectionMatchesIfAcceptedLocked(_ conn: UInt64) -> Bool {
+        guard let accepted = acceptedConnectionID else { return true }
+        return accepted == conn
     }
 
     private var isTokenLifecycleState: Bool {
@@ -650,5 +770,7 @@ final class GuiAuthSession {
             current.token.zeroize()
             attempt = nil
         }
+        hostTokenGeneration = nil
+        acceptedConnectionID = nil
     }
 }

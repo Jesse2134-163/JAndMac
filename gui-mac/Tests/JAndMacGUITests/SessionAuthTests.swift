@@ -16,7 +16,7 @@ final class SessionAuthTests: XCTestCase {
     private func delivered(now: Double = 100, hostID: UInt64 = 7)
         -> (session: GuiAuthSession, attempt: TokenAttempt, generation: Int, hostID: UInt64) {
         let startedResult = started(now: now, hostID: hostID)
-        let loaded = startedResult.session.handleStdoutLine("12:00:00.000 TOKEN_LOADED",
+        let loaded = startedResult.session.handleStdoutLine("12:00:00.000 TOKEN_LOADED gen=1",
                                                             hostInstanceID: hostID, now: now + 1)
         XCTAssertEqual(loaded, [])
         XCTAssertEqual(startedResult.session.currentState, .awaitingAndroidAck)
@@ -62,7 +62,7 @@ final class SessionAuthTests: XCTestCase {
     // 4 (M5-007D-02A): TOKEN_LOADED only means Host loaded the Token; it never sends DELIVERED.
     func testValidHostLoadAckWaitsForAndroidAckBeforeDelivered() throws {
         let first = started(now: 10, hostID: 9)
-        let acts = first.session.handleStdoutLine("12:34:56.789 TOKEN_LOADED",
+        let acts = first.session.handleStdoutLine("12:34:56.789 TOKEN_LOADED gen=1",
                                                   hostInstanceID: first.hostID, now: 11)
         XCTAssertEqual(acts, [])
         XCTAssertEqual(first.session.currentState, .awaitingAndroidAck)
@@ -76,7 +76,7 @@ final class SessionAuthTests: XCTestCase {
         let session = GuiAuthSession()
         let attempt = try session.startNewSession(now: 1).get()
         _ = session.hostStarted(generation: attempt.generation, hostInstanceID: 4, now: 1)
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 4, now: 2), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 4, now: 2), [])
         XCTAssertEqual(session.currentState, .awaitingAndroidAck)
         XCTAssertEqual(session.handleAndroidAck(sessionID: attempt.sessionID,
                                                 generation: attempt.generation,
@@ -99,7 +99,7 @@ final class SessionAuthTests: XCTestCase {
     func testAckWithMismatchedSessionIDIsIgnored() {
         let result = started()
         let wrongSID = result.attempt.sessionID == "0000000000000000" ? "1111111111111111" : "0000000000000000"
-        let actions = result.session.handleStdoutLine("TOKEN_LOADED", generation: result.generation,
+        let actions = result.session.handleStdoutLine("TOKEN_LOADED gen=1", generation: result.generation,
                                                       sessionID: wrongSID, now: 101)
         XCTAssertEqual(actions, [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
@@ -108,7 +108,7 @@ final class SessionAuthTests: XCTestCase {
     // 8
     func testAckWithMismatchedGenerationIsIgnored() {
         let result = started()
-        let actions = result.session.handleStdoutLine("TOKEN_LOADED", generation: result.generation + 5,
+        let actions = result.session.handleStdoutLine("TOKEN_LOADED gen=1", generation: result.generation + 5,
                                                       sessionID: result.attempt.sessionID, now: 101)
         XCTAssertEqual(actions, [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
@@ -117,11 +117,11 @@ final class SessionAuthTests: XCTestCase {
     // 9
     func testDuplicateAckIsIdempotent() {
         let result = delivered(now: 100)
-        let again = result.session.handleStdoutLine("12:00:00.000 TOKEN_LOADED",
+        let again = result.session.handleStdoutLine("12:00:00.000 TOKEN_LOADED gen=1",
                                                     hostInstanceID: result.hostID, now: 102)
         XCTAssertEqual(again, [])
         let current = result.session.currentAttempt!
-        let againExplicit = result.session.handleStdoutLine("TOKEN_LOADED",
+        let againExplicit = result.session.handleStdoutLine("TOKEN_LOADED gen=1",
                                                             generation: current.generation,
                                                             sessionID: current.sessionID, now: 103)
         XCTAssertEqual(againExplicit, [])
@@ -136,14 +136,14 @@ final class SessionAuthTests: XCTestCase {
     // 10
     func testOldGenerationAckIsIgnoredAfterRedelivery() {
         let result = delivered(now: 100)
-        let fail = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
+        let fail = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1",
                                                    hostInstanceID: result.hostID, now: 102)
         XCTAssertEqual(fail.first, .writeControlLine("INVALIDATE"))
         XCTAssertEqual(result.session.currentState, .deliveringToken)
         let newAttempt = result.session.currentAttempt!
         XCTAssertNotEqual(newAttempt.generation, result.generation)
 
-        let stale = result.session.handleStdoutLine("TOKEN_LOADED", generation: result.generation,
+        let stale = result.session.handleStdoutLine("TOKEN_LOADED gen=1", generation: result.generation,
                                                     sessionID: result.attempt.sessionID, now: 103)
         XCTAssertEqual(stale, [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
@@ -153,15 +153,15 @@ final class SessionAuthTests: XCTestCase {
     // 11
     func testOldGenerationStdoutCannotChangeNewAttempt() throws {
         let result = delivered(now: 100)
-        let fail = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
+        let fail = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1",
                                                    hostInstanceID: result.hostID, now: 102)
         XCTAssertEqual(fail.first, .writeControlLine("INVALIDATE"))
         let newGen = result.session.currentGeneration
         XCTAssertNotEqual(newGen, result.generation)
 
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK", generation: result.generation,
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK gen=1 conn=1", generation: result.generation,
                                                        sessionID: result.attempt.sessionID, now: 103), [])
-        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE", generation: result.generation,
+        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE gen=1 conn=1", generation: result.generation,
                                                        sessionID: result.attempt.sessionID, now: 104), [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
         XCTAssertEqual(result.session.currentGeneration, newGen)
@@ -172,7 +172,7 @@ final class SessionAuthTests: XCTestCase {
         _ = session2.hostStarted(generation: a1.generation, hostInstanceID: 1, now: 0)
         let a2 = try session2.startNewSession(now: 1).get()
         _ = session2.hostStarted(generation: a2.generation, hostInstanceID: 2, now: 1)
-        XCTAssertEqual(session2.handleStdoutLine("AUTH_OK", hostInstanceID: 1, now: 2), [])
+        XCTAssertEqual(session2.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: 1, now: 2), [])
         XCTAssertEqual(session2.currentState, .deliveringToken)
     }
 
@@ -192,7 +192,7 @@ final class SessionAuthTests: XCTestCase {
     // 13
     func testTokenReplacementInvalidatesOldTokenAndBumpsGeneration() {
         let result = delivered(now: 100)
-        let actions = result.session.handleStdoutLine("AUTH_FAILED attempts=2/3",
+        let actions = result.session.handleStdoutLine("AUTH_FAILED attempts=2/3 gen=1 conn=1",
                                                       hostInstanceID: result.hostID, now: 101)
         XCTAssertEqual(actions.count, 2)
         XCTAssertEqual(actions[0], .writeControlLine("INVALIDATE"))
@@ -210,15 +210,15 @@ final class SessionAuthTests: XCTestCase {
     // 14
     func testOldInvalidateNotificationDoesNotAffectNewToken() {
         let result = delivered(now: 100)
-        _ = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: result.hostID, now: 101)
+        _ = result.session.handleStdoutLine("AUTH_TIMEOUT gen=1 conn=1", hostInstanceID: result.hostID, now: 101)
         let newAttempt = result.session.currentAttempt!
 
-        let stale = result.session.handleStdoutLine("TOKEN_INVALIDATED", generation: result.generation,
+        let stale = result.session.handleStdoutLine("TOKEN_INVALIDATED gen=1", generation: result.generation,
                                                     sessionID: result.attempt.sessionID, now: 102)
         XCTAssertEqual(stale, [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
         XCTAssertEqual(result.session.currentAttempt, newAttempt)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 103), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: result.hostID, now: 103), [])
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: newAttempt.sessionID,
                                                        generation: newAttempt.generation,
@@ -247,7 +247,7 @@ final class SessionAuthTests: XCTestCase {
     // 18
     func testAuthOKDoesNotEnterRunningAndStopsTTL() {
         let result = delivered(now: 100)
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK", hostInstanceID: result.hostID, now: 105), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: result.hostID, now: 105), [])
         XCTAssertEqual(result.session.currentState, .authenticated)
         XCTAssertFalse(result.session.currentState.isRunning)
         XCTAssertNotEqual(result.session.currentState, .sessionOnline)
@@ -259,9 +259,9 @@ final class SessionAuthTests: XCTestCase {
     // 18b: AUTH_OK before Token delivery is rejected (no premature state advance)
     func testAuthOKBeforeTokenDeliveredIsIgnored() {
         let result = started(now: 100)
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK", hostInstanceID: result.hostID, now: 101), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: result.hostID, now: 101), [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
-        XCTAssertEqual(result.session.handleStdoutLine("AUTHENTICATING", hostInstanceID: result.hostID, now: 101), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTHENTICATING gen=1 conn=1", hostInstanceID: result.hostID, now: 101), [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
     }
 
@@ -269,15 +269,15 @@ final class SessionAuthTests: XCTestCase {
     func testOnlySessionOnlineEntersRunningAfterAuthOK() {
         let result = delivered(now: 100)
         // SESSION_ONLINE before AUTH_OK is ignored.
-        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE", hostInstanceID: result.hostID, now: 101), [])
+        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE gen=1 conn=1", hostInstanceID: result.hostID, now: 101), [])
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
 
-        XCTAssertEqual(result.session.handleStdoutLine("AUTHENTICATING", hostInstanceID: result.hostID, now: 102), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTHENTICATING gen=1 conn=1", hostInstanceID: result.hostID, now: 102), [])
         XCTAssertEqual(result.session.currentState, .authenticating)
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK", hostInstanceID: result.hostID, now: 103), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: result.hostID, now: 103), [])
         XCTAssertEqual(result.session.currentState, .authenticated)
         XCTAssertFalse(result.session.currentState.isRunning)
-        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE", hostInstanceID: result.hostID, now: 104), [])
+        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE gen=1 conn=1", hostInstanceID: result.hostID, now: 104), [])
         XCTAssertEqual(result.session.currentState, .sessionOnline)
         XCTAssertTrue(result.session.currentState.isRunning)
     }
@@ -285,19 +285,19 @@ final class SessionAuthTests: XCTestCase {
     // 20
     func testLateCallbacksAfterStopCannotRestoreRunning() {
         let result = delivered(now: 100)
-        _ = result.session.handleStdoutLine("AUTH_OK", hostInstanceID: result.hostID, now: 101)
+        _ = result.session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: result.hostID, now: 101)
         let stopActions = result.session.beginStop(now: 102)
         XCTAssertEqual(stopActions, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
         XCTAssertEqual(result.session.currentState, .stopping)
         result.session.finishStop()
         XCTAssertEqual(result.session.currentState, .stopped)
 
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK", generation: result.generation,
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK gen=1 conn=1", generation: result.generation,
                                                        sessionID: result.attempt.sessionID, now: 103), [])
-        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE", generation: result.generation,
+        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE gen=1 conn=1", generation: result.generation,
                                                        sessionID: result.attempt.sessionID, now: 104), [])
-        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE", hostInstanceID: result.hostID, now: 105), [])
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_FAILED attempts=1/3", generation: result.generation,
+        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE gen=1 conn=1", hostInstanceID: result.hostID, now: 105), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1", generation: result.generation,
                                                        sessionID: result.attempt.sessionID, now: 106), [])
         XCTAssertEqual(result.session.hostExited(hostInstanceID: result.hostID, status: 0, now: 107), [])
         XCTAssertEqual(result.session.hostStdoutClosed(hostInstanceID: result.hostID, now: 108), [])
@@ -309,13 +309,13 @@ final class SessionAuthTests: XCTestCase {
     func testRedeliveryBudgetIsOnePerStartAndNotResetByGenerationUpdate() {
         let result = delivered(now: 100)
         // First failure consumes the per-start budget and creates a new generation.
-        let first = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
+        let first = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1",
                                                     hostInstanceID: result.hostID, now: 101)
         XCTAssertEqual(first.count, 2)
         XCTAssertEqual(result.session.currentState, .deliveringToken)
         let gen2 = result.session.currentGeneration
         // Deliver the new token (Host load ACK, then Android read ACK).
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 102), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: result.hostID, now: 102), [])
         let gen2Attempt = result.session.currentAttempt!
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: gen2Attempt.sessionID,
                                                        generation: gen2Attempt.generation,
@@ -323,7 +323,7 @@ final class SessionAuthTests: XCTestCase {
                        [.writeControlLine("DELIVERED")])
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
         // Second failure must not redeliver again even though generation changed.
-        let second = result.session.handleStdoutLine("AUTH_FAILED attempts=2/3",
+        let second = result.session.handleStdoutLine("AUTH_FAILED attempts=2/3 gen=2 conn=2",
                                                      hostInstanceID: result.hostID, now: 103)
         XCTAssertEqual(second, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
         XCTAssertEqual(result.session.currentState, .failed("认证失败，且重发次数已用尽"))
@@ -334,13 +334,13 @@ final class SessionAuthTests: XCTestCase {
     // 22
     func testNewStartResetsBudgetAndStartsNewDeliveryAttempt() throws {
         let result = delivered(now: 100)
-        _ = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: result.hostID, now: 101)
-        _ = result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: result.hostID, now: 102)
+        _ = result.session.handleStdoutLine("AUTH_TIMEOUT gen=1 conn=1", hostInstanceID: result.hostID, now: 101)
+        _ = result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: result.hostID, now: 102)
         let secondAttempt = result.session.currentAttempt!
         _ = result.session.handleAndroidAck(sessionID: secondAttempt.sessionID,
                                             generation: secondAttempt.generation,
                                             hostInstanceID: result.hostID, now: 102.5)
-        let exhausted = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: result.hostID, now: 103)
+        let exhausted = result.session.handleStdoutLine("AUTH_TIMEOUT gen=2 conn=2", hostInstanceID: result.hostID, now: 103)
         XCTAssertEqual(exhausted, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
         guard case .failed = result.session.currentState else { return XCTFail("expected failed") }
 
@@ -351,14 +351,14 @@ final class SessionAuthTests: XCTestCase {
                                                       hostInstanceID: 21, now: 200)
         XCTAssertEqual(startActions, [.writeTokenLine(newAttempt.token.hex)])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 21, now: 201), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 21, now: 201), [])
         let newStartAttempt = result.session.currentAttempt!
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: newStartAttempt.sessionID,
                                                        generation: newStartAttempt.generation,
                                                        hostInstanceID: 21, now: 201.5),
                        [.writeControlLine("DELIVERED")])
         // Redelivery is available again for the new start().
-        let redelivery = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
+        let redelivery = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1",
                                                          hostInstanceID: 21, now: 202)
         XCTAssertEqual(redelivery.count, 2)
         XCTAssertEqual(redelivery[0], .writeControlLine("INVALIDATE"))
@@ -369,13 +369,13 @@ final class SessionAuthTests: XCTestCase {
     // Extra: AUTH_IN_PROGRESS is log-only and never burns the redelivery budget.
     func testAuthInProgressChangesNothing() {
         let result = delivered(now: 100)
-        let actions = result.session.handleStdoutLine("AUTH_IN_PROGRESS",
+        let actions = result.session.handleStdoutLine("AUTH_IN_PROGRESS gen=1 conn=2",
                                                       hostInstanceID: result.hostID, now: 101)
         XCTAssertEqual(actions, [])
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
         XCTAssertEqual(result.session.currentAttempt?.token, result.attempt.token)
         // Budget still available afterwards.
-        let fail = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
+        let fail = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1",
                                                    hostInstanceID: result.hostID, now: 102)
         XCTAssertEqual(fail.count, 2)
     }
@@ -393,7 +393,7 @@ final class SessionAuthTests: XCTestCase {
     // Extra: Host AUTH_TOKEN_EXPIRED fails the attempt and requests cleanup.
     func testHostTokenExpiredFailsSession() {
         let result = delivered(now: 100)
-        let actions = result.session.handleStdoutLine("AUTH_TOKEN_EXPIRED",
+        let actions = result.session.handleStdoutLine("AUTH_TOKEN_EXPIRED gen=1",
                                                       hostInstanceID: result.hostID, now: 131)
         XCTAssertEqual(actions, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
         XCTAssertEqual(result.session.currentState, .failed("会话凭据已过期"))
@@ -402,7 +402,7 @@ final class SessionAuthTests: XCTestCase {
     // Extra: bounded SESSION_ONLINE wait.
     func testSessionOnlineWaitTimesOut() {
         let result = delivered(now: 100)
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK", hostInstanceID: result.hostID, now: 101), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: result.hostID, now: 101), [])
         XCTAssertTrue(result.session.armSessionOnlineTimeout(generation: result.session.currentGeneration,
                                                              now: 101, timeout: 30))
         XCTAssertEqual(result.session.tick(now: 130.999), [])
@@ -411,20 +411,60 @@ final class SessionAuthTests: XCTestCase {
         XCTAssertEqual(actions, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
     }
 
-    // Extra: stdout parser only matches real status lines, never ordinary logs/stderr text.
+    // Extra: stdout parser only matches real status lines with mandatory gen/conn identity.
     func testHostStatusParserMatchesOnlyExactStatusLines() {
-        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 TOKEN_LOADED"), .tokenLoaded)
-        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 TOKEN_DELIVERED"), .tokenDelivered)
-        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTH_OK"), .authOK)
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 TOKEN_LOADED gen=1"),
+                       .tokenLoaded(generation: 1))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 TOKEN_DELIVERED gen=1"),
+                       .tokenDelivered(generation: 1))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 TOKEN_INVALID"), .tokenInvalid)
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 TOKEN_INVALIDATED gen=2"),
+                       .tokenInvalidated(generation: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTH_TOKEN_EXPIRED gen=2"),
+                       .authTokenExpired(generation: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTHENTICATING gen=1 conn=2"),
+                       .authenticating(generation: 1, connectionID: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTH_OK gen=1 conn=2"),
+                       .authOK(generation: 1, connectionID: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTH_TIMEOUT gen=1 conn=2"),
+                       .authTimeout(generation: 1, connectionID: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTH_IN_PROGRESS gen=1 conn=3"),
+                       .authInProgress(generation: 1, connectionID: 3))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTH_FAILED attempts=2/3 gen=1 conn=2"),
+                       .authFailed(attempts: 2, generation: 1, connectionID: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 SESSION_ONLINE gen=1 conn=2"),
+                       .sessionOnline(generation: 1, connectionID: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 SESSION_DISCONNECTED gen=1 conn=2"),
+                       .sessionDisconnected(generation: 1, connectionID: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 SESSION_STOPPED gen=1 conn=2"),
+                       .sessionStopped(generation: 1, connectionID: 2))
+        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 TCP_CONNECTED conn=2"),
+                       .tcpConnected(connectionID: 2))
+
+        // Legacy lines without gen/conn are invalid (no fallback to old parsing).
+        XCTAssertNil(HostStatusParser.parse("12:34:56.789 TOKEN_LOADED"))
+        XCTAssertNil(HostStatusParser.parse("TOKEN_LOADED"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK gen=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK conn=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTHENTICATING gen=1 conn=1 extra"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_FAILED attempts=1/3"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_FAILED attempts=1/3 gen=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_FAILED attempts=4/3 gen=1 conn=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_FAILED attempts=1/3 conn=1 gen=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_TOKEN_EXPIRED"))
+        // Malformed identity fields.
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK gen=0 conn=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK gen=-1 conn=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK gen=abc conn=1"))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK gen=1 conn="))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK gen=1 conn=1 "))
+        XCTAssertNil(HostStatusParser.parse("AUTH_OK  gen=1 conn=1"))
         XCTAssertNil(HostStatusParser.parse("12:34:56.789 AUTH_OK extra"))
-        XCTAssertEqual(HostStatusParser.parse("12:34:56.789 AUTH_FAILED attempts=2/3"),
-                       .authFailed(attempts: 2))
-        XCTAssertNil(HostStatusParser.parse("12:34:56.789 AUTH_FAILED attempts=4/3"))
-        XCTAssertNil(HostStatusParser.parse("12:34:56.789 ERROR: TOKEN_LOADED"))
+        XCTAssertNil(HostStatusParser.parse("12:34:56.789 ERROR: TOKEN_LOADED gen=1"))
         XCTAssertNil(HostStatusParser.parse("12:34:56.789 phone authenticated (connection 1)"))
         XCTAssertNil(HostStatusParser.parse("12:34:56.789 waiting for the phone"))
         XCTAssertNil(HostStatusParser.parse("plain text"))
-        XCTAssertEqual(HostStatusParser.parse("SESSION_ONLINE"), .sessionOnline)
     }
 
     // MARK: M5-007D-02A Android ACK gate
@@ -432,7 +472,7 @@ final class SessionAuthTests: XCTestCase {
     // 1: TOKEN_LOADED never sends DELIVERED immediately.
     func testTokenLoadedDoesNotSendDeliveredAndEntersAwaitingAndroidAck() {
         let result = started(now: 100)
-        let actions = result.session.handleStdoutLine("TOKEN_LOADED",
+        let actions = result.session.handleStdoutLine("TOKEN_LOADED gen=1",
                                                       hostInstanceID: result.hostID, now: 101)
         XCTAssertEqual(actions, [])
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
@@ -443,7 +483,7 @@ final class SessionAuthTests: XCTestCase {
     // 2 + 3: matching ACK sends DELIVERED exactly once; duplicates are idempotent.
     func testMatchingAndroidAckSendsDeliveredAndDuplicateIsIdempotent() {
         let result = started(now: 100)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1",
                                                        hostInstanceID: result.hostID, now: 101), [])
         let first = result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
                                                     generation: result.attempt.generation,
@@ -462,10 +502,10 @@ final class SessionAuthTests: XCTestCase {
         let session = GuiAuthSession()
         let old = try session.startNewSession(now: 0).get()
         _ = session.hostStarted(generation: old.generation, hostInstanceID: 5, now: 0)
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 5, now: 1), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 5, now: 1), [])
         let next = try session.startNewSession(now: 2).get()
         _ = session.hostStarted(generation: next.generation, hostInstanceID: 5, now: 2)
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 5, now: 3), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 5, now: 3), [])
         let stale = session.handleAndroidAck(sessionID: old.sessionID, generation: old.generation,
                                              hostInstanceID: 5, now: 4)
         XCTAssertEqual(stale, [])
@@ -475,7 +515,7 @@ final class SessionAuthTests: XCTestCase {
     // 5: wrong sessionID ACK is ignored.
     func testAndroidAckWithWrongSessionIDIsIgnored() {
         let result = started(now: 100)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1",
                                                        hostInstanceID: result.hostID, now: 101), [])
         let wrongSID = result.attempt.sessionID == "0000000000000000" ? "1111111111111111" : "0000000000000000"
         let actions = result.session.handleAndroidAck(sessionID: wrongSID,
@@ -488,7 +528,7 @@ final class SessionAuthTests: XCTestCase {
     // 6: wrong hostInstanceID ACK is ignored.
     func testAndroidAckWithWrongHostInstanceIDIsIgnored() {
         let result = started(now: 100, hostID: 7)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1",
                                                        hostInstanceID: 7, now: 101), [])
         let wrongHost = result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
                                                         generation: result.attempt.generation,
@@ -504,7 +544,7 @@ final class SessionAuthTests: XCTestCase {
     // 7: ACK timeout (10 s) fails the attempt and requests Host invalidation/stop.
     func testAndroidAckTimesOutAfter10Seconds() {
         let result = started(now: 100)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1",
                                                        hostInstanceID: result.hostID, now: 101), [])
         XCTAssertTrue(result.session.armAndroidAckTimeout(generation: result.attempt.generation, now: 102))
         XCTAssertEqual(result.session.tick(now: 111.999), [])
@@ -518,7 +558,7 @@ final class SessionAuthTests: XCTestCase {
     // 8: late ACK after stop is ignored.
     func testLateAndroidAckAfterStopIsIgnored() {
         let result = started(now: 100)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1",
                                                        hostInstanceID: result.hostID, now: 101), [])
         let stop = result.session.beginStop(now: 102)
         XCTAssertEqual(stop, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
@@ -533,7 +573,7 @@ final class SessionAuthTests: XCTestCase {
     // 9: after Token redelivery, the old attempt's ACK cannot affect the new attempt.
     func testAndroidAckAfterTokenRedeliveryDoesNotAffectNewAttempt() {
         let result = delivered(now: 100)
-        let redelivery = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3",
+        let redelivery = result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1",
                                                          hostInstanceID: result.hostID, now: 102)
         XCTAssertEqual(redelivery.first, .writeControlLine("INVALIDATE"))
         let newAttempt = result.session.currentAttempt!
@@ -546,7 +586,7 @@ final class SessionAuthTests: XCTestCase {
         XCTAssertEqual(result.session.currentState, .deliveringToken)
 
         // New Host load ACK; old ACK must still be ignored while awaiting the new Android ACK.
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED",
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2",
                                                        hostInstanceID: result.hostID, now: 104), [])
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
@@ -585,7 +625,7 @@ final class SessionAuthTests: XCTestCase {
         XCTAssertEqual(session.currentState, .deliveringToken)
 
         // TTL is 30 s from activation (10_000), not from preparation start (0).
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 1, now: 10_001), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 1, now: 10_001), [])
         XCTAssertEqual(session.handleAndroidAck(sessionID: activated.sessionID, generation: generation,
                                                 hostInstanceID: 1, now: 10_001),
                        [.writeControlLine("DELIVERED")])
@@ -603,10 +643,10 @@ final class SessionAuthTests: XCTestCase {
         let session = GuiAuthSession()
         let generation = session.beginTokenPreparation()
         XCTAssertEqual(session.hostStarted(generation: generation, hostInstanceID: 9, now: 1), [])
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 9, now: 1), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 9, now: 1), [])
         XCTAssertEqual(session.handleAndroidAck(sessionID: "0123456789abcdef", generation: generation,
                                                 hostInstanceID: 9, now: 1), [])
-        XCTAssertEqual(session.handleStdoutLine("AUTH_OK", hostInstanceID: 9, now: 1), [])
+        XCTAssertEqual(session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: 9, now: 1), [])
         XCTAssertEqual(session.currentState, .preparing)
         XCTAssertNil(session.currentAttempt)
 
@@ -636,7 +676,7 @@ final class SessionAuthTests: XCTestCase {
         _ = session.hostStarted(generation: generation, hostInstanceID: 2, now: 101)
         // Host load ACK clears the 10 s delivery deadline; the Token TTL still applies while
         // awaiting the Android ACK.
-        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 2, now: 101.5), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 2, now: 101.5), [])
         XCTAssertEqual(session.currentState, .awaitingAndroidAck)
         // Activation is the GUI TTL origin; Host load at 101 starts its own 30 s TTL and can
         // only grant a later (never earlier) deadline than GUI.

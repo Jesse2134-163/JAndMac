@@ -58,7 +58,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate.loadToken(hexLine: hexLine(tokenA), now: 100), .loaded(generation: 1))
         XCTAssertEqual(gate.currentState, .created)
         XCTAssertEqual(gate.currentTokenLength, 32)
-        XCTAssertTrue(events.contains("TOKEN_LOADED"))
+        XCTAssertTrue(events.contains("TOKEN_LOADED gen=1"))
 
         let early = gate.acceptConnection(now: 101)
         XCTAssertFalse(early.beginAuth)
@@ -67,7 +67,7 @@ final class AuthGateTests: XCTestCase {
 
         gate.markDelivered(now: 102)
         XCTAssertEqual(gate.currentState, .delivered)
-        XCTAssertTrue(events.contains("TOKEN_DELIVERED"))
+        XCTAssertTrue(events.contains("TOKEN_DELIVERED gen=1"))
         let accepted = gate.acceptConnection(now: 103)
         XCTAssertTrue(accepted.beginAuth)
         XCTAssertEqual(accepted.deadline!, 108, accuracy: 0.0001)
@@ -99,7 +99,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate.currentTokenLength, 0)
         XCTAssertEqual(gate.boundConnection, accept.connectionID)
         XCTAssertNil(gate.activeAuthConnection)
-        XCTAssertTrue(events.contains("AUTH_OK"))
+        XCTAssertTrue(events.contains("AUTH_OK gen=1 conn=1"))
         XCTAssertFalse(events.lines.joined().contains(hexLine(tokenA)))
     }
 
@@ -115,7 +115,7 @@ final class AuthGateTests: XCTestCase {
             let decision = gate.receive(connectionID: accepted.connectionID, bytes: authMessage(wrongToken), now: 1002.1 + Double(attempt))
             XCTAssertEqual(decision, .errorAndClose(.authFailed, "auth failed"))
             XCTAssertEqual(gate.currentFailureCount, attempt)
-            XCTAssertTrue(events.contains("AUTH_FAILED attempts=\(attempt)/3"))
+            XCTAssertTrue(events.contains("AUTH_FAILED attempts=\(attempt)/3 gen=1 conn=\(attempt)"))
             if attempt < 3 {
                 XCTAssertEqual(gate.currentState, .delivered)
                 XCTAssertEqual(gate.currentTokenLength, 32)
@@ -123,7 +123,7 @@ final class AuthGateTests: XCTestCase {
             } else {
                 XCTAssertEqual(gate.currentState, .invalidated)
                 XCTAssertEqual(gate.currentTokenLength, 0)
-                XCTAssertTrue(events.contains("TOKEN_INVALIDATED"))
+                XCTAssertTrue(events.contains("TOKEN_INVALIDATED gen=1"))
             }
         }
         // Reconnect with the correct Token after invalidation is still rejected and not counted.
@@ -169,7 +169,7 @@ final class AuthGateTests: XCTestCase {
                        .errorAndClose(.authFailed, "auth failed"))
         XCTAssertEqual(gate.currentFailureCount, 3)
         XCTAssertEqual(gate.currentState, .invalidated)
-        XCTAssertTrue(events.contains("TOKEN_INVALIDATED"))
+        XCTAssertTrue(events.contains("TOKEN_INVALIDATED gen=1"))
         let retry = gate.acceptConnection(now: 11)
         XCTAssertFalse(retry.beginAuth)
         XCTAssertEqual(retry.rejectError, .authFailed)
@@ -215,7 +215,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertTrue(ok.beginAuth)
         XCTAssertEqual(gate.receive(connectionID: ok.connectionID, bytes: authMessage(tokenA), now: 21.1),
                        .authenticated(connectionID: ok.connectionID, leftover: Data()))
-        XCTAssertFalse(events.contains("AUTH_FAILED attempts=1/3"))
+        XCTAssertFalse(events.lines.contains { $0.hasPrefix("AUTH_FAILED ") })
     }
 
     // MARK: Absolute 5 s deadline
@@ -236,7 +236,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate.currentState, .delivered)
         XCTAssertEqual(gate.currentFailureCount, 0)
         XCTAssertNil(gate.activeAuthConnection)
-        XCTAssertTrue(events.contains("AUTH_TIMEOUT"))
+        XCTAssertTrue(events.contains("AUTH_TIMEOUT gen=1 conn=1"))
         // Slot is free and the untouched Token can still authenticate on a new connection.
         let retry = gate.acceptConnection(now: 16)
         XCTAssertTrue(retry.beginAuth)
@@ -271,7 +271,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate2.timeout(connectionID: a2.connectionID, now: 15.0), .errorAndClose(.authTimeout, "auth timeout"))
         XCTAssertEqual(gate2.currentFailureCount, 0)
         XCTAssertEqual(gate2.currentState, .delivered)
-        XCTAssertTrue(events2.contains("AUTH_TIMEOUT"))
+        XCTAssertTrue(events2.contains("AUTH_TIMEOUT gen=1 conn=1"))
     }
 
     func testDisconnectBeforeAuthDoesNotCountAndReleasesSlot() {
@@ -285,7 +285,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate.currentState, .delivered)
         XCTAssertEqual(gate.currentFailureCount, 0)
         XCTAssertNil(gate.activeAuthConnection)
-        XCTAssertFalse(events.contains("AUTH_TIMEOUT"))
+        XCTAssertFalse(events.lines.contains { $0.hasPrefix("AUTH_TIMEOUT ") })
         // Same Token may retry on a new connection.
         let retry = gate.acceptConnection(now: 4)
         XCTAssertTrue(retry.beginAuth)
@@ -307,7 +307,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate.currentState, .authenticating)
         XCTAssertEqual(gate.currentFailureCount, 0)
         XCTAssertEqual(gate.activeAuthConnection, main.connectionID)
-        XCTAssertEqual(events.count("AUTH_IN_PROGRESS"), 1)
+        XCTAssertEqual(events.count("AUTH_IN_PROGRESS gen=1 conn=2"), 1)
 
         XCTAssertEqual(gate.receive(connectionID: main.connectionID, bytes: authMessage(tokenA), now: 10.2),
                        .authenticated(connectionID: main.connectionID, leftover: Data()))
@@ -315,7 +315,7 @@ final class AuthGateTests: XCTestCase {
         let after = gate.acceptConnection(now: 10.3)
         XCTAssertFalse(after.beginAuth)
         XCTAssertEqual(after.rejectError, .authFailed)
-        XCTAssertEqual(events.count("AUTH_IN_PROGRESS"), 1)
+        XCTAssertEqual(events.count("AUTH_IN_PROGRESS gen=1 conn=2"), 1)
         XCTAssertEqual(gate.currentState, .authenticated)
         XCTAssertEqual(gate.boundConnection, main.connectionID)
         XCTAssertEqual(gate.currentFailureCount, 0)
@@ -337,7 +337,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertTrue(competitor.beginAuth)
         XCTAssertEqual(gate.receive(connectionID: competitor.connectionID, bytes: authMessage(tokenA), now: 16.5),
                        .authenticated(connectionID: competitor.connectionID, leftover: Data()))
-        XCTAssertTrue(events.contains("AUTH_TIMEOUT"))
+        XCTAssertTrue(events.contains("AUTH_TIMEOUT gen=1 conn=1"))
         XCTAssertEqual(gate.currentFailureCount, 0)
     }
 
@@ -371,7 +371,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertTrue(rejections.allSatisfy { $0 == .authInProgress || $0 == .authFailed })
         XCTAssertEqual(gate.currentState, .authenticated)
         XCTAssertEqual(gate.currentFailureCount, 0)
-        XCTAssertEqual(events.count("AUTH_OK"), 1)
+        XCTAssertEqual(events.lines.filter { $0.hasPrefix("AUTH_OK ") }.count, 1)
         XCTAssertEqual(gate.currentTokenLength, 0)
     }
 
@@ -395,7 +395,7 @@ final class AuthGateTests: XCTestCase {
         // Disconnect invalidates the consumed Token.
         XCTAssertEqual(gate.connectionClosed(connectionID: first.connectionID, now: 4), .boundInvalidated)
         XCTAssertEqual(gate.currentState, .invalidated)
-        XCTAssertTrue(events.contains("TOKEN_INVALIDATED"))
+        XCTAssertTrue(events.contains("TOKEN_INVALIDATED gen=1"))
         let afterDisconnect = gate.acceptConnection(now: 5)
         XCTAssertFalse(afterDisconnect.beginAuth)
         XCTAssertEqual(afterDisconnect.rejectError, .authFailed)
@@ -410,7 +410,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertTrue(gate.tick(now: 130.0).isEmpty)
         XCTAssertEqual(gate.currentState, .invalidated)
         XCTAssertEqual(gate.currentTokenLength, 0)
-        XCTAssertTrue(events.contains("AUTH_TOKEN_EXPIRED"))
+        XCTAssertTrue(events.contains("AUTH_TOKEN_EXPIRED gen=1"))
         let expired = gate.acceptConnection(now: 130.1)
         XCTAssertFalse(expired.beginAuth)
         XCTAssertEqual(expired.rejectError, .authFailed)
@@ -423,7 +423,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate2.currentState, .delivered)
         XCTAssertTrue(gate2.tick(now: 30).isEmpty)
         XCTAssertEqual(gate2.currentState, .invalidated)
-        XCTAssertTrue(events2.contains("AUTH_TOKEN_EXPIRED"))
+        XCTAssertTrue(events2.contains("AUTH_TOKEN_EXPIRED gen=1"))
 
         // TTL expiry while a main connection is authenticating closes that connection.
         let (gate3, events3) = makeGate()
@@ -434,7 +434,7 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate3.tick(now: 30), [late.connectionID])
         XCTAssertEqual(gate3.currentState, .invalidated)
         XCTAssertEqual(gate3.receive(connectionID: late.connectionID, bytes: authMessage(tokenA), now: 30.1).isErrorAndClose, true)
-        XCTAssertTrue(events3.contains("AUTH_TOKEN_EXPIRED"))
+        XCTAssertTrue(events3.contains("AUTH_TOKEN_EXPIRED gen=1"))
 
         // Authenticated state stops TTL entirely.
         let (gate4, _) = makeGate()
@@ -455,7 +455,7 @@ final class AuthGateTests: XCTestCase {
         gate.invalidate(now: 2)
         XCTAssertEqual(gate.currentState, .invalidated)
         XCTAssertEqual(gate.currentTokenLength, 0)
-        XCTAssertTrue(events.contains("TOKEN_INVALIDATED"))
+        XCTAssertTrue(events.contains("TOKEN_INVALIDATED gen=1"))
         let r = gate.acceptConnection(now: 3)
         XCTAssertEqual(r.rejectError, .authFailed)
     }
@@ -493,7 +493,9 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate.connectionClosed(connectionID: old.connectionID, now: 7), .none)
         XCTAssertEqual(gate.currentState, .authenticated)
         XCTAssertEqual(gate.boundConnection, fresh.connectionID)
-        XCTAssertEqual(events.count("AUTH_OK"), 2)
+        XCTAssertEqual(events.lines.filter { $0.hasPrefix("AUTH_OK ") }.count, 2)
+        XCTAssertTrue(events.contains("AUTH_OK gen=1 conn=1"))
+        XCTAssertTrue(events.contains("AUTH_OK gen=2 conn=2"))
     }
 
     func testReportAuthOkDeferredToServerCommitPoint() {
@@ -503,9 +505,10 @@ final class AuthGateTests: XCTestCase {
         let accepted = gate.acceptConnection(now: 2)
         XCTAssertEqual(gate.receive(connectionID: accepted.connectionID, bytes: authMessage(tokenA), now: 2.1, reportAuthOK: false),
                        .authenticated(connectionID: accepted.connectionID, leftover: Data()))
-        XCTAssertFalse(events.contains("AUTH_OK"), "Server emits AUTH_OK only at the binding commit point")
-        XCTAssertTrue(gate.commitBinding(connectionID: accepted.connectionID))
-        XCTAssertEqual(events.count("AUTH_OK"), 1)
+        XCTAssertFalse(events.lines.contains { $0.hasPrefix("AUTH_OK ") },
+                       "Server emits AUTH_OK only at the binding commit point")
+        XCTAssertEqual(gate.commitBinding(connectionID: accepted.connectionID), 1)
+        XCTAssertEqual(events.count("AUTH_OK gen=1 conn=1"), 1)
         XCTAssertEqual(gate.currentState, .authenticated)
 
         // INVALIDATE before the Server commit: commitBinding must fail and never emit AUTH_OK.
@@ -516,10 +519,114 @@ final class AuthGateTests: XCTestCase {
         XCTAssertEqual(gate2.receive(connectionID: accepted2.connectionID, bytes: authMessage(tokenA), now: 2.1, reportAuthOK: false),
                        .authenticated(connectionID: accepted2.connectionID, leftover: Data()))
         gate2.invalidate(now: 2.2)
-        XCTAssertFalse(gate2.commitBinding(connectionID: accepted2.connectionID))
-        XCTAssertFalse(events2.contains("AUTH_OK"))
+        XCTAssertNil(gate2.commitBinding(connectionID: accepted2.connectionID))
+        XCTAssertFalse(events2.lines.contains { $0.hasPrefix("AUTH_OK ") })
         XCTAssertEqual(gate2.currentState, .invalidated)
         XCTAssertNil(gate2.boundConnection)
+    }
+
+    // MARK: Token generation / connection identity on stdout
+
+    func testTokenGenerationIncrementsMonotonicallyAndEventsCarryCorrectGen() {
+        let (gate, events) = makeGate()
+        XCTAssertEqual(gate.loadToken(hexLine: hexLine(tokenA), now: 0), .loaded(generation: 1))
+        gate.markDelivered(now: 1)
+        XCTAssertTrue(events.contains("TOKEN_LOADED gen=1"))
+        XCTAssertTrue(events.contains("TOKEN_DELIVERED gen=1"))
+
+        XCTAssertEqual(gate.loadToken(hexLine: hexLine(tokenB), now: 2), .loaded(generation: 2))
+        gate.markDelivered(now: 3)
+        XCTAssertTrue(events.contains("TOKEN_LOADED gen=2"))
+        XCTAssertTrue(events.contains("TOKEN_DELIVERED gen=2"))
+
+        XCTAssertEqual(gate.loadToken(hexLine: hexLine(tokenA), now: 4), .loaded(generation: 3))
+        gate.markDelivered(now: 5)
+        XCTAssertTrue(events.contains("TOKEN_LOADED gen=3"))
+        XCTAssertTrue(events.contains("TOKEN_DELIVERED gen=3"))
+        XCTAssertEqual(events.count("TOKEN_LOADED gen=1"), 1)
+        XCTAssertEqual(events.count("TOKEN_LOADED gen=2"), 1)
+        XCTAssertEqual(events.count("TOKEN_LOADED gen=3"), 1)
+    }
+
+    func testAuthEventCarriesTokenGenerationAndConnectionID() {
+        let (gate, events) = makeGate()
+        gate.loadToken(hexLine: hexLine(tokenA), now: 0)
+        gate.markDelivered(now: 1)
+        let accepted = gate.acceptConnection(now: 2)
+        XCTAssertEqual(accepted.connectionID, 1)
+        XCTAssertTrue(events.contains("AUTHENTICATING gen=1 conn=1"))
+        XCTAssertEqual(gate.receive(connectionID: accepted.connectionID, bytes: authMessage(tokenA),
+                                    now: 2.1, reportAuthOK: false),
+                       .authenticated(connectionID: accepted.connectionID, leftover: Data()))
+        XCTAssertEqual(gate.commitBinding(connectionID: accepted.connectionID), 1)
+        XCTAssertTrue(events.contains("AUTH_OK gen=1 conn=1"))
+    }
+
+    func testAuthTimeoutAndFailureKeepTheirOriginalGenerationAndConnection() {
+        let (gate, events) = makeGate()
+        gate.loadToken(hexLine: hexLine(tokenA), now: 0)
+        gate.markDelivered(now: 1)
+        let first = gate.acceptConnection(now: 2)
+        XCTAssertTrue(first.beginAuth)
+        XCTAssertEqual(gate.timeout(connectionID: first.connectionID, now: 7),
+                       .errorAndClose(.authTimeout, "auth timeout"))
+        XCTAssertTrue(events.contains("AUTH_TIMEOUT gen=1 conn=1"))
+
+        // New Token: late events belonging to the old connection/token must not claim gen=2.
+        XCTAssertEqual(gate.loadToken(hexLine: hexLine(tokenB), now: 8), .loaded(generation: 2))
+        gate.markDelivered(now: 9)
+        let second = gate.acceptConnection(now: 10)
+        XCTAssertTrue(second.beginAuth)
+        XCTAssertEqual(second.connectionID, 2)
+        XCTAssertTrue(events.contains("AUTHENTICATING gen=2 conn=2"))
+        XCTAssertEqual(gate.receive(connectionID: second.connectionID, bytes: authMessage(wrongToken), now: 10.1),
+                       .errorAndClose(.authFailed, "auth failed"))
+        XCTAssertTrue(events.contains("AUTH_FAILED attempts=1/3 gen=2 conn=2"))
+        XCTAssertEqual(events.count("AUTH_FAILED attempts=1/3 gen=1 conn=1"), 0)
+        XCTAssertEqual(gate.timeout(connectionID: first.connectionID, now: 20), .needMore)
+    }
+
+    func testAuthTokenExpiredIsBoundToExpiredTokenGeneration() {
+        let (gate, events) = makeGate()
+        gate.loadToken(hexLine: hexLine(tokenA), now: 0)
+        XCTAssertTrue(gate.tick(now: 30).isEmpty)
+        XCTAssertEqual(gate.currentState, .invalidated)
+        XCTAssertTrue(events.contains("AUTH_TOKEN_EXPIRED gen=1"))
+
+        gate.loadToken(hexLine: hexLine(tokenB), now: 31)
+        gate.markDelivered(now: 32)
+        // The old expiration line must not be relabelled as the new generation.
+        XCTAssertEqual(events.count("AUTH_TOKEN_EXPIRED gen=1"), 1)
+        XCTAssertEqual(events.count("AUTH_TOKEN_EXPIRED gen=2"), 0)
+        XCTAssertTrue(events.contains("TOKEN_LOADED gen=2"))
+        gate.acceptConnection(now: 33)
+        _ = gate.tick(now: 61)
+        XCTAssertTrue(events.contains("AUTH_TOKEN_EXPIRED gen=2"))
+    }
+
+    func testConcurrentStatusLinesAreCompleteSingleLines() {
+        let collector = StatusLineCollector()
+        let gate = AuthGate(timeouts: .frozen, emit: { collector.append($0) })
+        gate.loadToken(hexLine: hexLine(tokenA), now: 0)
+        gate.markDelivered(now: 1)
+        let iterations = 64
+        DispatchQueue.concurrentPerform(iterations: iterations) { _ in
+            _ = gate.acceptConnection(now: 2)
+        }
+        let lines = collector.lines
+        // 2 Token lines + 2 lines (TCP_CONNECTED + AUTHENTICATING/AUTH_IN_PROGRESS) per accept.
+        XCTAssertEqual(lines.count, iterations * 2 + 2)
+        let allowed = ["TOKEN_LOADED gen=1", "TOKEN_DELIVERED gen=1"]
+        for line in lines {
+            XCTAssertFalse(line.contains("\n"))
+            if allowed.contains(line) { continue }
+            let parts = line.split(separator: " ")
+            let isConnect = parts.count == 2 && parts[0] == "TCP_CONNECTED" && parts[1].hasPrefix("conn=")
+            let isAuthAction = parts.count == 3
+                && (parts[0] == "AUTH_IN_PROGRESS" || parts[0] == "AUTHENTICATING")
+                && parts[1] == "gen=1" && parts[2].hasPrefix("conn=")
+            XCTAssertTrue(isConnect || isAuthAction, "unexpected/incomplete status line: \(line)")
+        }
     }
 
     func testConstantTimeEquals() {

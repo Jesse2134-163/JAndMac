@@ -18,7 +18,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
     private func delivered(now: Double = 100, hostID: UInt64 = 7)
         -> (session: GuiAuthSession, attempt: TokenAttempt, generation: Int, hostID: UInt64) {
         let result = started(now: now, hostID: hostID)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: hostID, now: now + 1), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: hostID, now: now + 1), [])
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: result.attempt.sessionID,
                                                        generation: result.attempt.generation,
@@ -132,7 +132,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
 
         // awaitingAndroidAck: DELIVERED has not been sent yet.
         let waitingAck = started(now: 100, hostID: 7)
-        XCTAssertEqual(waitingAck.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 101), [])
+        XCTAssertEqual(waitingAck.session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 7, now: 101), [])
         XCTAssertEqual(waitingAck.session.currentState, .awaitingAndroidAck)
         XCTAssertEqual(waitingAck.session.handleRetryExhausted(
             sessionID: waitingAck.attempt.sessionID, generation: waitingAck.attempt.generation,
@@ -141,7 +141,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
 
         // authenticated: AUTH_OK already proves authentication succeeded.
         let authenticated = delivered(now: 100, hostID: 7)
-        XCTAssertEqual(authenticated.session.handleStdoutLine("AUTH_OK", hostInstanceID: 7, now: 105), [])
+        XCTAssertEqual(authenticated.session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: 7, now: 105), [])
         XCTAssertEqual(authenticated.session.currentState, .authenticated)
         XCTAssertEqual(authenticated.session.handleRetryExhausted(
             sessionID: authenticated.attempt.sessionID, generation: authenticated.attempt.generation,
@@ -150,8 +150,8 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
 
         // sessionOnline: already running.
         let online = delivered(now: 100, hostID: 7)
-        _ = online.session.handleStdoutLine("AUTH_OK", hostInstanceID: 7, now: 105)
-        _ = online.session.handleStdoutLine("SESSION_ONLINE", hostInstanceID: 7, now: 106)
+        _ = online.session.handleStdoutLine("AUTH_OK gen=1 conn=1", hostInstanceID: 7, now: 105)
+        _ = online.session.handleStdoutLine("SESSION_ONLINE gen=1 conn=1", hostInstanceID: 7, now: 106)
         XCTAssertEqual(online.session.currentState, .sessionOnline)
         XCTAssertEqual(online.session.handleRetryExhausted(
             sessionID: online.attempt.sessionID, generation: online.attempt.generation,
@@ -219,7 +219,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
         let afterFirst = result.session.currentAttempt
 
         // Advance the new attempt through Host load and Android ACK.
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 111), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: 7, now: 111), [])
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: recovery.sessionID,
                                                        generation: recovery.generation,
@@ -238,7 +238,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
     func testAuthTimeoutFirstWinsAndStaleNoticeCannotRecoverAgain() {
         let result = delivered(now: 100, hostID: 7)
         let old = result.attempt
-        let timeout = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: 7, now: 105)
+        let timeout = result.session.handleStdoutLine("AUTH_TIMEOUT gen=1 conn=1", hostInstanceID: 7, now: 105)
         XCTAssertEqual(timeout.count, 2)
         XCTAssertEqual(timeout[0], .writeControlLine("INVALIDATE"))
         XCTAssertEqual(result.session.currentState, .deliveringToken)
@@ -265,16 +265,16 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
         XCTAssertEqual(result.session.currentAttempt?.sessionID, recovery.sessionID)
 
         // Stale AUTH_TIMEOUT/AUTH_FAILED while the new Token is still being delivered.
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: 7, now: 106), [])
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_FAILED attempts=1/3", hostInstanceID: 7, now: 106.5), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_TIMEOUT gen=1 conn=1", hostInstanceID: 7, now: 106), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_FAILED attempts=1/3 gen=1 conn=1", hostInstanceID: 7, now: 106.5), [])
         XCTAssertEqual(result.session.currentGeneration, genAfterRecovery)
         XCTAssertEqual(result.session.currentAttempt, attemptAfterRecovery)
         XCTAssertEqual(result.session.currentState, .deliveringToken)
 
         // Still ignored while waiting for the new Android ACK.
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 107), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: 7, now: 107), [])
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: 7, now: 108), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_TIMEOUT gen=1 conn=1", hostInstanceID: 7, now: 108), [])
         XCTAssertEqual(result.session.currentGeneration, genAfterRecovery)
         XCTAssertEqual(result.session.currentAttempt, attemptAfterRecovery)
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
@@ -298,7 +298,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
                     if outcome.failureReason != nil { accepted += 1 }
                     probe.unlock()
                 } else {
-                    let actions = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: 7, now: 110)
+                    let actions = result.session.handleStdoutLine("AUTH_TIMEOUT gen=1 conn=1", hostInstanceID: 7, now: 110)
                     probe.lock()
                     if !actions.isEmpty { recoveries += 1; accepted += 1 }
                     probe.unlock()
@@ -362,12 +362,12 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
         XCTAssertEqual(result.session.currentState, .deliveringToken)
 
         // Old attempt stdout context cannot advance the new attempt either.
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", generation: old.generation,
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1", generation: old.generation,
                                                        sessionID: old.sessionID, now: 110.6), [])
         XCTAssertEqual(result.session.currentState, .deliveringToken)
 
         // New attempt must receive Host TOKEN_LOADED then its own Android ACK.
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 111), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: 7, now: 111), [])
         XCTAssertEqual(result.session.currentState, .awaitingAndroidAck)
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: old.sessionID,
                                                        generation: old.generation,
@@ -380,11 +380,11 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
 
         // AUTH_OK only reaches authenticated, never running.
-        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK", hostInstanceID: 7, now: 113), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTH_OK gen=2 conn=2", hostInstanceID: 7, now: 113), [])
         XCTAssertEqual(result.session.currentState, .authenticated)
         XCTAssertFalse(result.session.currentState.isRunning)
         // SESSION_ONLINE is required for running.
-        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE", hostInstanceID: 7, now: 114), [])
+        XCTAssertEqual(result.session.handleStdoutLine("SESSION_ONLINE gen=2 conn=2", hostInstanceID: 7, now: 114), [])
         XCTAssertEqual(result.session.currentState, .sessionOnline)
         XCTAssertTrue(result.session.currentState.isRunning)
     }
@@ -395,7 +395,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
             sessionID: result.attempt.sessionID, generation: result.attempt.generation,
             hostInstanceID: 7, now: 110)
         let recovery = try XCTUnwrap(first.recovery)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 111), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: 7, now: 111), [])
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: recovery.sessionID,
                                                        generation: recovery.generation,
                                                        hostInstanceID: 7, now: 112),
@@ -403,7 +403,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
 
         // Budget was consumed by recovery; AUTH_TIMEOUT fails instead of redelivering again.
-        let timeout = result.session.handleStdoutLine("AUTH_TIMEOUT", hostInstanceID: 7, now: 113)
+        let timeout = result.session.handleStdoutLine("AUTH_TIMEOUT gen=2 conn=2", hostInstanceID: 7, now: 113)
         XCTAssertEqual(timeout, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
         XCTAssertEqual(result.session.currentState, .failed("认证超时，且重发次数已用尽"))
         XCTAssertNil(result.session.currentAttempt)
@@ -415,7 +415,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
             sessionID: result.attempt.sessionID, generation: result.attempt.generation,
             hostInstanceID: 7, now: 110)
         let recovery = try XCTUnwrap(first.recovery)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 111), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: 7, now: 111), [])
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: recovery.sessionID,
                                                        generation: recovery.generation,
                                                        hostInstanceID: 7, now: 112),
@@ -435,7 +435,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
 
     func testNoticeAcceptedWhileHostIsAuthenticating() throws {
         let result = delivered(now: 100, hostID: 7)
-        XCTAssertEqual(result.session.handleStdoutLine("AUTHENTICATING", hostInstanceID: 7, now: 105), [])
+        XCTAssertEqual(result.session.handleStdoutLine("AUTHENTICATING gen=1 conn=1", hostInstanceID: 7, now: 105), [])
         XCTAssertEqual(result.session.currentState, .authenticating)
         let outcome = result.session.handleRetryExhausted(
             sessionID: result.attempt.sessionID, generation: result.attempt.generation,
@@ -468,7 +468,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
             sessionID: second.attempt.sessionID, generation: second.attempt.generation,
             hostInstanceID: 7, now: 120)
         let secondRecovery = try XCTUnwrap(secondOutcome.recovery)
-        XCTAssertEqual(second.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 121), [])
+        XCTAssertEqual(second.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: 7, now: 121), [])
         XCTAssertEqual(second.session.handleAndroidAck(sessionID: secondRecovery.sessionID,
                                                        generation: secondRecovery.generation,
                                                        hostInstanceID: 7, now: 122),
@@ -486,7 +486,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
             sessionID: result.attempt.sessionID, generation: result.attempt.generation,
             hostInstanceID: 7, now: 110)
         let recovery = try XCTUnwrap(first.recovery)
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 7, now: 111), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=2", hostInstanceID: 7, now: 111), [])
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: recovery.sessionID,
                                                        generation: recovery.generation,
                                                        hostInstanceID: 7, now: 112),
@@ -501,7 +501,7 @@ final class SessionAuthRetryExhaustedTests: XCTestCase {
         XCTAssertEqual(result.session.hostStarted(generation: fresh.generation,
                                                   hostInstanceID: 9, now: 200),
                        [.writeTokenLine(fresh.token.hex)])
-        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 9, now: 201), [])
+        XCTAssertEqual(result.session.handleStdoutLine("TOKEN_LOADED gen=1", hostInstanceID: 9, now: 201), [])
         let freshAttempt = try XCTUnwrap(result.session.currentAttempt)
         XCTAssertEqual(result.session.handleAndroidAck(sessionID: freshAttempt.sessionID,
                                                        generation: freshAttempt.generation,
