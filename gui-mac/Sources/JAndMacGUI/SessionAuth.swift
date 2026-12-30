@@ -65,6 +65,8 @@ extension SessionToken: CustomStringConvertible {
 
 enum TokenGenerationError: Error, Equatable {
     case csprngFailed(Int32)
+    /// `activateToken` was called outside `.preparing` or with a stale generation.
+    case invalidState
 }
 
 /// One Token attempt: bound to sessionID, generation, Host instance and delivery attempt.
@@ -77,6 +79,9 @@ struct TokenAttempt: Equatable {
 
 enum GuiAuthState: Equatable {
     case stopped
+    /// Non-Token preparation (remote cleanup, permission probe, APK install, adb reverse) is in
+    /// progress. No Token exists yet and the 30 s TTL has NOT started.
+    case preparing
     case startingHost
     case deliveringToken
     /// Host confirmed `TOKEN_LOADED`; waiting until Android has read, validated and deleted the
@@ -194,7 +199,7 @@ final class GuiAuthSession {
     var isActive: Bool {
         lock.lock(); defer { lock.unlock() }
         switch state {
-        case .startingHost, .deliveringToken, .awaitingAndroidAck, .tokenDelivered, .authenticating, .authenticated:
+        case .preparing, .startingHost, .deliveringToken, .awaitingAndroidAck, .tokenDelivered, .authenticating, .authenticated:
             return true
         case .stopped, .stopping, .sessionOnline, .failed:
             return false
@@ -206,10 +211,11 @@ final class GuiAuthSession {
         return generation == attemptGeneration
     }
 
-    /// Starts a new `start()`: bumps generation (invalidating old callbacks/token), generates a
-    /// fresh 32-byte Token + 16-hex sessionID, resets the per-start redelivery budget and starts
-    /// the absolute 30 s TTL.
-    func startNewSession(now: Double) -> Result<TokenAttempt, TokenGenerationError> {
+    /// First phase of a new `start()`: bumps generation (invalidating old callbacks/token) and
+    /// enters `.preparing`. NO Token is generated and the 30 s TTL does NOT start yet; the Token
+    /// lifecycle only starts in `activateToken` after all non-Token preparation (stale remote
+    /// file cleanup, permission probe, APK install, adb reverse) has completed.
+    func beginTokenPreparation() -> Int {
         lock.lock(); defer { lock.unlock() }
         zeroAttemptLocked()
         generation += 1
@@ -218,6 +224,19 @@ final class GuiAuthSession {
         ttlDeadline = nil
         sessionOnlineDeadline = nil
         redeliveryUsed = false
+        state = .preparing
+        return generation
+    }
+
+    /// Second phase of a new `start()`: generates the fresh 32-byte Token + 16-hex sessionID and
+    /// starts the absolute 30 s Token TTL at `now` (the Token lifecycle start). Called only after
+    /// non-Token preparation completed, immediately before starting the Host and handing the
+    /// Token to its stdin. The TTL is never extended by delivery, ACK or retries.
+    func activateToken(generation: Int, now: Double) -> Result<TokenAttempt, TokenGenerationError> {
+        lock.lock(); defer { lock.unlock() }
+        guard state == .preparing, self.generation == generation else {
+            return .failure(.invalidState)
+        }
         do {
             let token = try SessionToken.csprng(count: 32)
             let sid = try SessionToken.csprng(count: 8).hex
@@ -233,6 +252,13 @@ final class GuiAuthSession {
             state = .failed("无法生成会话凭据")
             return .failure(.csprngFailed(-1))
         }
+    }
+
+    /// Convenience one-shot helper (tests and callers without non-Token preparation): begins
+    /// preparation and immediately activates the Token at the same timestamp.
+    func startNewSession(now: Double) -> Result<TokenAttempt, TokenGenerationError> {
+        let gen = beginTokenPreparation()
+        return activateToken(generation: gen, now: now)
     }
 
     /// Host process has started: emit the Token first line and arm the 10 s delivery timeout.
@@ -266,7 +292,7 @@ final class GuiAuthSession {
     private func handleStatusLocked(_ status: HostStatus?, now: Double) -> [AuthAction] {
         guard let status else { return [] }
         switch state {
-        case .stopped, .stopping, .failed:
+        case .stopped, .stopping, .failed, .preparing:
             return []
         default:
             break
@@ -418,7 +444,7 @@ final class GuiAuthSession {
     func tick(now: Double) -> [AuthAction] {
         lock.lock(); defer { lock.unlock() }
         switch state {
-        case .stopped, .stopping, .sessionOnline, .failed:
+        case .stopped, .stopping, .sessionOnline, .failed, .preparing:
             return []
         case .startingHost:
             if let ttl = ttlDeadline, now >= ttl {
@@ -473,6 +499,16 @@ final class GuiAuthSession {
         lock.lock(); defer { lock.unlock() }
         switch state {
         case .stopped, .stopping:
+            return []
+        case .preparing:
+            // No Token or Host exists yet; just invalidate the preparation generation.
+            zeroAttemptLocked()
+            generation += 1
+            deliveryDeadline = nil
+            androidAckDeadline = nil
+            ttlDeadline = nil
+            sessionOnlineDeadline = nil
+            state = .stopping
             return []
         case .failed:
             zeroAttemptLocked()

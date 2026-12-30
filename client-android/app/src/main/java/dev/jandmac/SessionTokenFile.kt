@@ -5,6 +5,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Verified credentials loaded from the GUI-delivered Token file.
@@ -53,6 +55,13 @@ object SessionTokenFile {
     const val ACK_FILE_NAME = ".jandmac-session.ack"
     const val RETRY_EXHAUSTED_FILE_NAME = ".jandmac-session.retry-exhausted"
 
+    /**
+     * Fixed temporary ACK name in the same directory as the final ACK. It never contains the
+     * Token or any secret. The final ACK only appears through an atomic same-directory rename
+     * after the temporary file has been fully written, flushed and fsynced.
+     */
+    const val ACK_TEMP_FILE_NAME = ".jandmac-session.ack.tmp"
+
     const val SESSION_ID_LENGTH = 16
     const val TOKEN_HEX_LENGTH = 64
     const val TOKEN_BYTES = 32
@@ -69,7 +78,6 @@ object SessionTokenFile {
     fun loadAndConfirm(directory: File): TokenFileResult {
         if (!directory.isDirectory) return failure(TokenFileResult.Failure.Reason.MISSING)
         val tokenFile = File(directory, TOKEN_FILE_NAME)
-        val ackFile = File(directory, ACK_FILE_NAME)
         if (!tokenFile.isFile) return failure(TokenFileResult.Failure.Reason.MISSING)
 
         // Hard cap: never read more than 83 bytes so a corrupt/huge file cannot exhaust memory.
@@ -116,25 +124,67 @@ object SessionTokenFile {
             return failure(TokenFileResult.Failure.Reason.DELETE_FAILED)
         }
 
-        val ackBytes = (credentials.sessionID + "\n").toByteArray(Charsets.US_ASCII)
-        val ackOk = try {
-            FileOutputStream(ackFile, false).use { out ->
+        // Atomic ACK publication: write/sync a same-directory temp file, then rename it onto the
+        // final ACK path so the 250 ms GUI poll can never observe an empty or partial ACK.
+        if (!writeAckAtomically(directory, credentials.sessionID)) {
+            credentials.zeroize()
+            return failure(TokenFileResult.Failure.Reason.ACK_WRITE_FAILED)
+        }
+        return TokenFileResult.Success(credentials)
+    }
+
+    /**
+     * Publishes the ACK (`sessionID + "\n"`) atomically inside [directory]:
+     *   1. write the complete payload to the fixed temp file (same directory/filesystem),
+     *   2. flush + fsync and close it,
+     *   3. atomically rename temp -> final ACK (POSIX rename replaces the target in place).
+     * Never exposes a partial final ACK. On any failure the temp file is removed and `false` is
+     * returned; the caller zeroes the credentials. `rename` is injectable for deterministic tests.
+     */
+    internal fun writeAckAtomically(
+        directory: File,
+        sessionID: String,
+        rename: (File, File) -> Unit = ::atomicReplace,
+    ): Boolean {
+        val tempFile = File(directory, ACK_TEMP_FILE_NAME)
+        val ackFile = File(directory, ACK_FILE_NAME)
+        val ackBytes = (sessionID + "\n").toByteArray(Charsets.US_ASCII)
+        var published = false
+        try {
+            // Remove a stale temp file from an interrupted previous attempt, if any.
+            if (tempFile.exists() && !tempFile.delete()) return false
+            FileOutputStream(tempFile, false).use { out ->
                 out.write(ackBytes)
                 out.flush()
                 out.fd.sync()
             }
-            true
+            rename(tempFile, ackFile)
+            published = true
+            return true
         } catch (e: IOException) {
-            false
+            return false
+        } catch (e: RuntimeException) {
+            return false
         } finally {
             ackBytes.fill(0)
+            if (!published && tempFile.exists()) {
+                tempFile.delete()
+            }
         }
-        if (!ackOk) {
-            credentials.zeroize()
-            ackFile.delete()
-            return failure(TokenFileResult.Failure.Reason.ACK_WRITE_FAILED)
-        }
-        return TokenFileResult.Success(credentials)
+    }
+
+    /**
+     * Same-directory atomic replace. `rename(2)` on Android/Linux atomically replaces an existing
+     * target file within one filesystem; temp and target always live in the same directory, so
+     * cross-filesystem rename is never attempted. Throws if the target cannot be replaced.
+     */
+    internal fun atomicReplace(source: File, target: File) {
+        Files.move(
+            source.toPath(),
+            target.toPath(),
+            StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING,
+        )
     }
 
     /**

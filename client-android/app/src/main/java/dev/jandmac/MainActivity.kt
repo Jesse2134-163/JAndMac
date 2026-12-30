@@ -135,6 +135,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         decoder.release()
         sessionCredentials?.zeroize()
         sessionCredentials = null
+        if (sessionInput is SessionAuthInput.TokenReady) {
+            // Non-sensitive lifecycle marker: proves the in-memory Token was cleared on destroy.
+            Log.i(Protocol.TAG, "session token cleared")
+        }
     }
 
     /**

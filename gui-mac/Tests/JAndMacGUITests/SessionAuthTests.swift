@@ -560,4 +560,91 @@ final class SessionAuthTests: XCTestCase {
                        [.writeControlLine("DELIVERED")])
         XCTAssertEqual(result.session.currentState, .tokenDelivered)
     }
+
+    // MARK: M5-007D-02A-R1 deferred Token activation / TTL start
+
+    // Pre-Token preparation (cleanup, permissions, APK install, reverse) may take a long time;
+    // it must not generate a Token, start the TTL, or fail on TTL expiry.
+    func testPreTokenPreparationDoesNotStartTokenOrTTLUntilActivation() throws {
+        let session = GuiAuthSession()
+        let generation = session.beginTokenPreparation()
+        XCTAssertEqual(session.currentState, .preparing)
+        XCTAssertNil(session.currentAttempt, "no Token may exist before activation")
+        XCTAssertTrue(session.isActive)
+        // Simulate a slow APK install / cleanup far beyond 30 s before the Token exists.
+        XCTAssertEqual(session.tick(now: 500), [])
+        XCTAssertEqual(session.currentState, .preparing)
+        XCTAssertEqual(session.tick(now: 10_000), [])
+        XCTAssertEqual(session.currentState, .preparing)
+
+        let activated = try session.activateToken(generation: generation, now: 10_000).get()
+        XCTAssertEqual(activated.generation, generation)
+        XCTAssertEqual(session.currentState, .startingHost)
+        let actions = session.hostStarted(generation: generation, hostInstanceID: 1, now: 10_000)
+        XCTAssertEqual(actions, [.writeTokenLine(activated.token.hex)])
+        XCTAssertEqual(session.currentState, .deliveringToken)
+
+        // TTL is 30 s from activation (10_000), not from preparation start (0).
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 1, now: 10_001), [])
+        XCTAssertEqual(session.handleAndroidAck(sessionID: activated.sessionID, generation: generation,
+                                                hostInstanceID: 1, now: 10_001),
+                       [.writeControlLine("DELIVERED")])
+        XCTAssertEqual(session.tick(now: 10_029.999), [])
+        XCTAssertEqual(session.currentState, .tokenDelivered)
+        let expired = session.tick(now: 10_030)
+        XCTAssertEqual(expired, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
+        XCTAssertEqual(session.currentState, .failed("会话凭据已过期"))
+        XCTAssertNil(session.currentAttempt)
+    }
+
+    // Before activation there is no attempt: ACKs, Host lines and Host-start actions are all
+    // ignored, so an old ACK can never be accepted during preparation.
+    func testPreparingStateIgnoresAcksAndHostEventsAndCanBeCancelled() throws {
+        let session = GuiAuthSession()
+        let generation = session.beginTokenPreparation()
+        XCTAssertEqual(session.hostStarted(generation: generation, hostInstanceID: 9, now: 1), [])
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 9, now: 1), [])
+        XCTAssertEqual(session.handleAndroidAck(sessionID: "0123456789abcdef", generation: generation,
+                                                hostInstanceID: 9, now: 1), [])
+        XCTAssertEqual(session.handleStdoutLine("AUTH_OK", hostInstanceID: 9, now: 1), [])
+        XCTAssertEqual(session.currentState, .preparing)
+        XCTAssertNil(session.currentAttempt)
+
+        // stop during preparation invalidates the preparation generation without Host actions.
+        XCTAssertEqual(session.beginStop(now: 2), [])
+        XCTAssertEqual(session.currentState, .stopping)
+        session.finishStop()
+        XCTAssertEqual(session.currentState, .stopped)
+        XCTAssertFalse(session.isCurrent(generation))
+
+        // A stale generation cannot activate a Token after stop/new preparation.
+        XCTAssertEqual(session.activateToken(generation: generation, now: 3), .failure(.invalidState))
+        let next = session.beginTokenPreparation()
+        XCTAssertNotEqual(generation, next)
+        XCTAssertEqual(session.activateToken(generation: generation, now: 4), .failure(.invalidState))
+        XCTAssertEqual(session.currentState, .preparing)
+        XCTAssertNoThrow(try session.activateToken(generation: next, now: 5).get())
+    }
+
+    // Host and GUI share the frozen 30 s Token TTL: both start at Token creation/load, and GUI's
+    // TTL is anchored at activation (before Host load) so GUI never outlives Host's deadline.
+    func testTokenTTLMatchesFrozen30SecondsAtActivation() throws {
+        XCTAssertEqual(GuiAuthTimeouts.frozen.tokenTTL, 30)
+        let session = GuiAuthSession()
+        let generation = session.beginTokenPreparation()
+        let attempt = try session.activateToken(generation: generation, now: 100).get()
+        _ = session.hostStarted(generation: generation, hostInstanceID: 2, now: 101)
+        // Host load ACK clears the 10 s delivery deadline; the Token TTL still applies while
+        // awaiting the Android ACK.
+        XCTAssertEqual(session.handleStdoutLine("TOKEN_LOADED", hostInstanceID: 2, now: 101.5), [])
+        XCTAssertEqual(session.currentState, .awaitingAndroidAck)
+        // Activation is the GUI TTL origin; Host load at 101 starts its own 30 s TTL and can
+        // only grant a later (never earlier) deadline than GUI.
+        XCTAssertEqual(attempt.generation, generation)
+        XCTAssertEqual(session.tick(now: 129.999), [])
+        XCTAssertEqual(session.currentState, .awaitingAndroidAck)
+        let actions = session.tick(now: 130)
+        XCTAssertEqual(actions, [.writeControlLine("INVALIDATE"), .closeStdin, .stopHost])
+        XCTAssertEqual(session.currentState, .failed("会话凭据已过期"))
+    }
 }

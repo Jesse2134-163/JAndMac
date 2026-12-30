@@ -283,12 +283,17 @@ enum TokenFileTransferError: LocalizedError {
     case invalidSessionID
     case localFileFailed(String)
     case localCleanupFailed(String)
+    /// The main operation failed AND deleting the local temp Token file also failed. Both
+    /// failures are reported together; neither message ever contains Token material.
+    case operationAndCleanupFailed(operation: String, cleanup: String)
 
     var errorDescription: String? {
         switch self {
         case .invalidSessionID: return "会话标识无效"
         case .localFileFailed(let text): return "无法创建本地会话凭据文件：\(text)"
         case .localCleanupFailed(let text): return "无法删除本地会话凭据文件：\(text)"
+        case .operationAndCleanupFailed(let operation, let cleanup):
+            return "\(operation)；同时无法删除本地会话凭据文件：\(cleanup)"
         }
     }
 }
@@ -306,9 +311,10 @@ enum TokenFileTransfer {
 
     /// Creates a fresh local file with mode 0600 holding the strict two-line Token format
     /// (`sessionID\n` + `tokenHex\n`). The transient byte buffer is zeroed before return.
-    static func createLocalTokenFile(sessionID: String, token: SessionToken) throws -> URL {
+    static func createLocalTokenFile(sessionID: String, token: SessionToken,
+                                     directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
         guard isValidSessionID(sessionID) else { throw TokenFileTransferError.invalidSessionID }
-        let url = FileManager.default.temporaryDirectory
+        let url = directory
             .appendingPathComponent("jandmac-token-\(UUID().uuidString).tmp")
         var bytes: [UInt8] = []
         bytes.reserveCapacity(82)
@@ -348,7 +354,13 @@ enum TokenFileTransfer {
         }
         close(fd)
         if let failureText {
-            try? removeLocalTokenFile(url)
+            do {
+                try removeLocalTokenFile(url)
+            } catch {
+                throw TokenFileTransferError.operationAndCleanupFailed(
+                    operation: "无法创建本地会话凭据文件：\(failureText)",
+                    cleanup: error.localizedDescription)
+            }
             throw TokenFileTransferError.localFileFailed(failureText)
         }
         return url
@@ -364,24 +376,40 @@ enum TokenFileTransfer {
         }
     }
 
-    /// Runs `body` with a fresh local Token file and always deletes the file afterwards, both on
-    /// success and when `body` throws. Throws if local deletion fails after a successful body.
+    /// Runs `body` with a fresh local Token file and ALWAYS attempts to delete the file
+    /// afterwards, both on success and when `body` throws. Cleanup failure is never swallowed:
+    /// - body success + cleanup failure -> `localCleanupFailed`
+    /// - body failure + cleanup success -> the original body error is rethrown unchanged
+    /// - body failure + cleanup failure -> `operationAndCleanupFailed` preserving both messages
     static func withLocalTokenFile<T>(sessionID: String, token: SessionToken,
+                                      directory: URL = FileManager.default.temporaryDirectory,
                                       _ body: (URL) throws -> T) throws -> T {
-        let url = try createLocalTokenFile(sessionID: sessionID, token: token)
-        let value: T
+        let url = try createLocalTokenFile(sessionID: sessionID, token: token, directory: directory)
+        var bodyOutcome: Result<T, Error>
         do {
-            value = try body(url)
+            bodyOutcome = .success(try body(url))
         } catch {
-            try? removeLocalTokenFile(url)
-            throw error
+            bodyOutcome = .failure(error)
         }
+        var cleanupFailure: String?
         do {
             try removeLocalTokenFile(url)
         } catch {
-            throw TokenFileTransferError.localCleanupFailed(error.localizedDescription)
+            cleanupFailure = error.localizedDescription
         }
-        return value
+        switch bodyOutcome {
+        case .success(let value):
+            if let cleanupFailure {
+                throw TokenFileTransferError.localCleanupFailed(cleanupFailure)
+            }
+            return value
+        case .failure(let bodyError):
+            if let cleanupFailure {
+                throw TokenFileTransferError.operationAndCleanupFailed(
+                    operation: bodyError.localizedDescription, cleanup: cleanupFailure)
+            }
+            throw bodyError
+        }
     }
 }
 

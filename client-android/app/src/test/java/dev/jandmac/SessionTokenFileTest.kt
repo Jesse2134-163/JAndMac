@@ -10,6 +10,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 class SessionTokenFileTest {
     @get:Rule
@@ -32,6 +33,7 @@ class SessionTokenFileTest {
     ): ByteArray = (sessionID + newline + token + newline).toByteArray(Charsets.US_ASCII)
 
     private fun ackFile(dir: File) = File(dir, SessionTokenFile.ACK_FILE_NAME)
+    private fun ackTempFile(dir: File) = File(dir, SessionTokenFile.ACK_TEMP_FILE_NAME)
     private fun tokenFile(dir: File) = File(dir, SessionTokenFile.TOKEN_FILE_NAME)
 
     private fun failureReason(result: TokenFileResult): TokenFileResult.Failure.Reason? =
@@ -54,6 +56,7 @@ class SessionTokenFileTest {
         assertTrue("ACK file must exist", ack.isFile)
         assertEquals(sid + "\n", String(ack.readBytes(), Charsets.US_ASCII))
         assertEquals(17, ack.length().toInt())
+        assertFalse("temporary ACK file must not remain after success", ackTempFile(dir).exists())
         assertFalse("credentials.toString must not leak the token", success.credentials.toString().contains(tokenHex))
     }
 
@@ -151,6 +154,79 @@ class SessionTokenFileTest {
 
         assertEquals(TokenFileResult.Failure.Reason.ACK_WRITE_FAILED, failureReason(result))
         assertFalse("Token file is still deleted before the ACK attempt", tokenFile(dir).exists())
+        assertFalse("temporary ACK must be cleaned up when the rename fails", ackTempFile(dir).exists())
+        assertTrue("the un-renameable target directory is left untouched", ackFile(dir).isDirectory)
+    }
+
+    // ACK atomic publication: the final ACK does not exist until the complete temp file has been
+    // written/flushed/fsynced and renamed; no temp file is left afterwards.
+    @Test
+    fun ackIsPublishedAtomicallyOnlyAfterCompleteTempWrite() {
+        val dir = dir()
+        writeToken(dir, content())
+        var observedTempContent: String? = null
+        var tempExistedAtRename = false
+        var finalExistedBeforeRename = true
+        var observedTempName: String? = null
+        var observedFinalName: String? = null
+
+        val ok = SessionTokenFile.writeAckAtomically(dir, sid) { src, dst ->
+            observedTempName = src.name
+            observedFinalName = dst.name
+            tempExistedAtRename = src.isFile
+            finalExistedBeforeRename = dst.exists()
+            observedTempContent = String(src.readBytes(), Charsets.US_ASCII)
+            SessionTokenFile.atomicReplace(src, dst)
+        }
+
+        assertTrue("atomic ACK publish must succeed", ok)
+        assertEquals(SessionTokenFile.ACK_TEMP_FILE_NAME, observedTempName)
+        assertEquals(SessionTokenFile.ACK_FILE_NAME, observedFinalName)
+        assertTrue("temp file must exist complete before rename", tempExistedAtRename)
+        assertFalse("final ACK must not exist before the atomic rename", finalExistedBeforeRename)
+        assertEquals("temp ACK must contain only sessionID + LF", sid + "\n", observedTempContent)
+        assertEquals(17, observedTempContent!!.toByteArray(Charsets.US_ASCII).size)
+        assertTrue("final ACK exists after rename", ackFile(dir).isFile)
+        assertEquals(sid + "\n", String(ackFile(dir).readBytes(), Charsets.US_ASCII))
+        assertFalse("no temp ACK may be left behind", ackTempFile(dir).exists())
+    }
+
+    // rename failure must not report success, must leave no temp ACK and no final ACK.
+    @Test
+    fun renameFailureDoesNotReportSuccessAndCleansTemporaryAck() {
+        val dir = dir()
+        writeToken(dir, content())
+        val ok = SessionTokenFile.writeAckAtomically(dir, sid) { _, _ ->
+            throw IOException("simulated rename failure")
+        }
+        assertFalse("rename failure must not report success", ok)
+        assertFalse("temporary ACK must be cleaned up after rename failure", ackTempFile(dir).exists())
+        assertFalse("final ACK must not exist after rename failure", ackFile(dir).exists())
+
+        // Full loadAndConfirm path: directory at the final ACK path makes rename(2) fail.
+        val blocked = this.dir()
+        writeToken(blocked, content())
+        assertTrue(File(blocked, SessionTokenFile.ACK_FILE_NAME).mkdir())
+        val result = SessionTokenFile.loadAndConfirm(blocked)
+        assertEquals(TokenFileResult.Failure.Reason.ACK_WRITE_FAILED, failureReason(result))
+        assertFalse("temporary ACK must not remain after failed rename", ackTempFile(blocked).exists())
+        assertFalse("final ACK must not be a file after failed rename", ackFile(blocked).isFile)
+        assertFalse("Token file is deleted before ACK publish", tokenFile(blocked).exists())
+    }
+
+    // A stale temp ACK from an interrupted attempt is removed/overwritten and never published.
+    @Test
+    fun staleTemporaryAckIsReplacedAndFinalAckContainsOnlySessionIdAndLf() {
+        val dir = dir()
+        writeToken(dir, content())
+        ackTempFile(dir).writeBytes("half-written".toByteArray(Charsets.US_ASCII))
+        val result = SessionTokenFile.loadAndConfirm(dir)
+        assertTrue(result is TokenFileResult.Success)
+        val ack = ackFile(dir)
+        assertTrue(ack.isFile)
+        assertEquals(sid + "\n", String(ack.readBytes(), Charsets.US_ASCII))
+        assertEquals(17, ack.length().toInt())
+        assertFalse("stale temp ACK must not remain", ackTempFile(dir).exists())
     }
 
     // 11

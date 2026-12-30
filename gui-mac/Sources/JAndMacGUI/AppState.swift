@@ -30,6 +30,34 @@ enum PermissionsProbe {
     }
 }
 
+/// Strict pre-Token start gate (M5-007D-02A-R1). Before a new session may generate a Token,
+/// start the Host or launch the phone Activity, stale remote Token/ACK/retry-exhausted files
+/// must be removed successfully. A cleanup failure aborts the start so an old ACK can never be
+/// mistaken for the new session's ACK. `remove` is injectable for deterministic tests.
+enum PreTokenPreparation {
+    enum RemoteCleanupOutcome: Equatable {
+        case ready
+        case cleanupFailed(String)
+        case cancelled
+    }
+
+    static func cleanRemoteSessionFiles(
+        adb: URL, serial: String,
+        shouldContinue: () -> Bool = { true },
+        remove: (URL, String) throws -> Void = { adb, serial in
+            try DeviceManager.removeSessionFiles(adb: adb, serial: serial)
+        }
+    ) -> RemoteCleanupOutcome {
+        guard shouldContinue() else { return .cancelled }
+        do {
+            try remove(adb, serial)
+        } catch {
+            return .cleanupFailed("清理手机端旧会话文件失败：\(error.localizedDescription)")
+        }
+        return shouldContinue() ? .ready : .cancelled
+    }
+}
+
 /// Everything the SwiftUI views observe. All @Published mutations happen on the main thread;
 /// blocking work (adb, doctor, display reconfiguration) runs on `bg`.
 final class AppState: ObservableObject {
@@ -385,16 +413,10 @@ final class AppState: ObservableObject {
         activeSerial = device.serial
         missingDeviceTicks = 0
         lastSeenPhoneID = nil
-        let tokenResult = auth.startNewSession(now: now())
-        let attempt: Int
-        switch tokenResult {
-        case .success(let tokenAttempt):
-            attempt = tokenAttempt.generation
-        case .failure:
-            phase = .failed("无法生成会话凭据")
-            appendLog(.error, "无法生成会话凭据")
-            return
-        }
+        // Pre-Token preparation only: invalidate old attempts and reserve a generation. The
+        // Token itself (and its 30 s TTL) is generated later, after all non-Token preparation
+        // (remote cleanup, permission probe, APK install, adb reverse) has completed.
+        let attempt = auth.beginTokenPreparation()
         lastSyncedAuthState = auth.currentState
         let settingsCopy = settings
         let mirrorCopy = mode == .mirror
@@ -409,12 +431,23 @@ final class AppState: ObservableObject {
 
     private func runStart(attempt: Int, host: URL, adb: URL, apk: URL, serial: String, settings: StreamSettings, mirror: Bool) {
         guard isCurrent(attempt) else { return }
-        // New session: clear stale remote Token/ACK files before anything else, so a Host start
-        // failure can never leave a previous session's Token file behind on the device.
-        if let warning = removeRemoteSessionFilesWarning(adb: adb, serial: serial) {
-            postLog(attempt, .warning, warning)
+        // Strict gate: stale remote Token/ACK/retry-exhausted files must be removed before a new
+        // session may continue. Failure aborts this start: no Token is generated, no Host is
+        // started, no Token file is pushed and the phone Activity is never launched, so an old
+        // ACK can never satisfy the new session.
+        switch PreTokenPreparation.cleanRemoteSessionFiles(
+            adb: adb, serial: serial,
+            shouldContinue: { [weak self] in self?.isCurrent(attempt) ?? false }) {
+        case .cancelled:
+            return
+        case .cleanupFailed(let message):
+            finishStartFailure(attempt, message)
+            return
+        case .ready:
+            break
         }
         guard isCurrent(attempt) else { return }
+
         guard let perms = PermissionsProbe.probe(hostBinary: host) else {
             finishStartFailure(attempt, "无法运行 JAndMac Host 自检")
             return
@@ -439,8 +472,49 @@ final class AppState: ObservableObject {
             }
             return
         }
-
         guard isCurrent(attempt) else { return }
+
+        // Non-Token preparation completes BEFORE the Token is generated, so a slow APK install
+        // or reverse setup can never consume any part of the 30 s Token TTL.
+        postPhase(attempt, "正在安装手机端 APK…")
+        do {
+            try DeviceManager.install(adb: adb, serial: serial, apk: apk)
+        } catch {
+            finishStartFailure(attempt, error.localizedDescription, adb: adb, serial: serial)
+            return
+        }
+        guard isCurrent(attempt) else { return }
+        postLog(attempt, .system, "APK 已安装 / 更新")
+
+        postPhase(attempt, "正在建立 USB 反向通道…")
+        do {
+            try DeviceManager.setupReverse(adb: adb, serial: serial)
+        } catch {
+            finishStartFailure(attempt, error.localizedDescription, adb: adb, serial: serial)
+            return
+        }
+        guard isCurrent(attempt) else { return }
+
+        // Token lifecycle starts here: generate the 32-byte Token + sessionID and arm the frozen
+        // 30 s TTL immediately before starting the Host and handing the Token to its stdin.
+        var activated = false
+        DispatchQueue.main.sync {
+            guard self.isCurrent(attempt) else { return }
+            switch self.auth.activateToken(generation: attempt, now: self.now()) {
+            case .success:
+                activated = true
+                self.lastSyncedAuthState = self.auth.currentState
+                self.syncPhaseFromAuth(proc: nil)
+            case .failure:
+                break
+            }
+        }
+        guard isCurrent(attempt) else { return }
+        guard activated else {
+            finishStartFailure(attempt, "无法生成会话凭据")
+            return
+        }
+
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(attempt) else { return }
             self.phase = .starting("正在启动 Host…")
@@ -501,25 +575,6 @@ final class AppState: ObservableObject {
             finishStartFailure(attempt, "Host 启动后立即退出，请确认已授予 JAndMac Host 权限并查看日志", proc: proc, adb: adb, serial: serial)
             return
         }
-
-        postPhase(attempt, "正在安装手机端 APK…")
-        do {
-            try DeviceManager.install(adb: adb, serial: serial, apk: apk)
-        } catch {
-            finishStartFailure(attempt, error.localizedDescription, proc: proc, adb: adb, serial: serial)
-            return
-        }
-        guard isCurrent(attempt) else { abortStart(proc: proc, adb: adb, serial: serial); return }
-        postLog(attempt, .system, "APK 已安装 / 更新")
-
-        postPhase(attempt, "正在建立 USB 反向通道…")
-        do {
-            try DeviceManager.setupReverse(adb: adb, serial: serial)
-        } catch {
-            finishStartFailure(attempt, error.localizedDescription, proc: proc, adb: adb, serial: serial)
-            return
-        }
-        guard isCurrent(attempt) else { abortStart(proc: proc, adb: adb, serial: serial); return }
 
         // Deliver the Token file to the app-specific external directory BEFORE launching the
         // phone app: MainActivity.onCreate reads/validates/deletes it and writes the ACK. The
@@ -686,7 +741,7 @@ final class AppState: ObservableObject {
                 break
             case .awaitingAndroidAck, .tokenDelivered, .authenticating, .authenticated, .sessionOnline:
                 return true
-            case .failed, .stopped, .stopping:
+            case .preparing, .failed, .stopped, .stopping:
                 return false
             }
             usleep(20_000)
@@ -802,7 +857,7 @@ final class AppState: ObservableObject {
         guard state != lastSyncedAuthState else { return }
         lastSyncedAuthState = state
         switch state {
-        case .startingHost, .stopping:
+        case .startingHost, .stopping, .preparing:
             break
         case .deliveringToken:
             if phase != .stopping && phase != .running { phase = .starting("正在交付会话凭据…") }
