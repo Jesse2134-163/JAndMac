@@ -5,7 +5,7 @@
 **文档基线：** Git `main` `cfd8cdde3009ae61efa27d29388ed39b3ad3fe87`（在 `b622b668` 基础上完成首次冻结，后续审核修订仅改文档）  
 **依据：** `docs/adr/0001-v1-technical-baseline.md`、`docs/PROTOCOL.md`、`docs/ARCHITECTURE.md`、`docs/PROTOCOL-TEST-VECTORS.md`、`SPEC.md`、`DEVELOPMENT_PLAN.md`、`AGENTS.md`  
 **实测源码基线：** `35ae202` 导入并在 `b622b668` 仅同步文档；本文第 1 节列出实际代码事实，设计与代码不符处均标为【待 M5-007B/C 实现】  
-**审核修订记录：** ① 修正 T-08 交错超时/断开的失败计数预期；② 明确 `AUTH_OK` 仅为 Host stdout 内部状态行、非网络消息，并修正 T-01 时序；③ 区分 `AUTHENTICATED` 与 `SESSION_ONLINE`，GUI `.running` 仅在会话真正在线后设置；④ 补齐 `AUTH_IN_PROGRESS` 的后续连接行为；⑤ 明确物理 USB 拔插约 3s 设备丢失检测与 Host 10s 虚拟显示器宽限的适用范围，是否统一为 10s 列为 Q2 待决策；⑥ 修正 GUI `Delivered` 状态 `AUTH_IN_PROGRESS` 冲突并补齐 `AUTH_RETRY_EXHAUSTED` 内部通知闭环（复用 ADB ack 通道）
+**审核修订记录：** ① 修正 T-08 交错超时/断开的失败计数预期；② 明确 `AUTH_OK` 仅为 Host stdout 内部状态行、非网络消息，并修正 T-01 时序；③ 区分 `AUTHENTICATED` 与 `SESSION_ONLINE`，GUI `.running` 仅在会话真正在线后设置；④ 补齐 `AUTH_IN_PROGRESS` 的后续连接行为；⑤ 明确物理 USB 拔插约 3s 设备丢失检测与 Host 10s 虚拟显示器宽限的适用范围，是否统一为 10s 列为 Q2 待决策；⑥ 修正 GUI `Delivered` 状态 `AUTH_IN_PROGRESS` 冲突并补齐 `AUTH_RETRY_EXHAUSTED` 内部通知闭环（复用 ADB ack 通道）；⑦ 统一 `AUTH_IN_PROGRESS` 计数定义（首次计入、3 次响应上限、2 次 1s 退避、第 3 次响应耗尽）并补齐 generation / attempt 生命周期与预算规则
 
 ---
 
@@ -41,7 +41,7 @@
 |---|---|---|
 | **GUI** (`JAndMac.app`) | 用 CSPRNG 生成 32 字节 Token 与 8 字节非敏感 `sessionID`；通过继承 stdin 管道交给 Host；通过 `adb push` 放入 Android 应用专属目录；轮询 Android 非敏感 ack 与 `AUTH_RETRY_EXHAUSTED` 内部通知（§3.5）；确认 ack 后向 Host 发 `DELIVERED` 并仅此时允许 Android 连接；解析 Host stdout 状态行；生成/替换/作废 Token；有界重发（每 `start()` 至多 1 次）；停止时清理全部资源 | `AppPhase` + `GuiAuthState`（内存，随 generation 失效） |
 | **macOS Host** (`jandmac run`) | 从 stdin 载入 Token，内存保存并清零；维护 Token 状态、失败计数、TTL、唯一认证槽；在 `Server` 与 `Session` 之间拦截所有入站消息；常数时间比较；认证成功前禁止一切显示/采集/编码/输入副作用；发出 `ERROR` 与 token-free stdout 状态行；认证成功后把带 `connectionID` 的消息交给 `Session`；不参与 Android→GUI 的重试耗尽通知 | `TokenEntry` + `AuthGate`（Host 内存，进程退出即失） |
-| **Android** (`dev.jandmac`) | `onCreate` 读取并立即删除 Token 文件，写 ack；仅在持有已确认 Token 时发起 TCP；连接后**首条消息必须为 `AUTH`**；解析 `ERROR`/`BYE`；收到认证类错误立即清零 Token，不再用旧 Token 重连；`AUTH_IN_PROGRESS` 三次退避重试耗尽时产生 `AUTH_RETRY_EXHAUSTED` 内部事件并写非敏感通知文件；等待 GUI 下发新 Token（重启 Activity）；保持现有 1s 重连与 10s 宽限协调 | `AndroidAuthState` + 最小 UI 状态（Waiting/Connecting/Connected/Reconnecting/Error） |
+| **Android** (`dev.jandmac`) | `onCreate` 读取并立即删除 Token 文件，写 ack；仅在持有已确认 Token 时发起 TCP；连接后**首条消息必须为 `AUTH`**；解析 `ERROR`/`BYE`；收到认证类错误立即清零 Token，不再用旧 Token 重连；同一 Token 累计收到第 3 次 `AUTH_IN_PROGRESS` 时产生 `AUTH_RETRY_EXHAUSTED` 内部事件并写非敏感通知文件（§3.5）；等待 GUI 下发新 Token（重启 Activity）；保持现有 1s 重连与 10s 宽限协调 | `AndroidAuthState` + 最小 UI 状态（Waiting/Connecting/Connected/Reconnecting/Error） |
 
 **关键不变量：**
 1. 同一时刻全局至多一个有效 Token，由 GUI 生成并替换（替换即旧 Token 立即失效）。
@@ -128,25 +128,33 @@ Created / Delivered / Authenticating ──TTL到期 / GUI替换 / GUI停止 / H
 2. **若 A 认证成功**：Token 立即转为 `Authenticated` 并消费，绑定 A 的 `connectionID`；此后（含并发在途与之后到达的）所有其他连接一律返回 `ERROR(AUTH_FAILED)`，**不再返回 `AUTH_IN_PROGRESS`**，且不影响 A 的会话。
 3. **若 A 5 秒超时或认证完成前 TCP 断开**：释放认证槽、关闭 A，Token 退回 `Delivered`（`failureCount` 单调不重置）；此时后续连接才允许重新竞争唯一认证槽。
 4. `AUTH_IN_PROGRESS` 全程不计失败次数，也不赋予被拒连接认证尝试；不可借并发拒绝绕过 3 次比较失败限制。
-5. GUI 收到单条 `AUTH_IN_PROGRESS` 仅记警告日志，**不作废旧 Token、不生成新 Token**；仅当 Android 三次退避耗尽后经 §3.5 内部通知闭环上报且满足代际/会话有效性/主连接结果门控时，才由 GUI 有界重发新 Token。
+5. GUI 收到单条 `AUTH_IN_PROGRESS` 仅记警告日志，**不作废旧 Token、不生成新 Token**；仅当 Android 在同一 Token 累计第 3 次 `AUTH_IN_PROGRESS` 响应耗尽后经 §3.5 内部通知闭环上报且满足代际/会话有效性/主连接结果门控时，才由 GUI 有界重发新 Token。
 
 ### 3.4 Android 状态（`Connection` + `MainActivity`）
 
 | 状态（UI 状态） | 进入条件 | 退出条件 | 允许操作 | 禁止操作 | 资源清理 | 通知对象 |
 |---|---|---|---|---|---|---|
 | `Waiting`（Waiting） | `onCreate` 尚未读到 Token 文件；或 Token 已清零等待 GUI 下发 | 读到并删除 Token 文件、写出 ack → `Connecting` | 读取/删除 Token 文件、写 ack、持有内存 Token | 发起 TCP 连接；打印 Token | 关闭文件句柄；立即删除远端 Token 文件 | UI 状态 |
-| `Connecting`（Connecting/Reconnecting） | 持有已确认 Token，进入 1s 重连循环 | 收到 `CONFIG` 且解码器配置成功 → `Connected`；收到认证类 `ERROR`/`BYE`/IOException → 按 §7/§4 处理；超过 30s TTL 未完成认证 → `Reconnecting` | 连接 `127.0.0.1:port`；首条发 `AUTH(35B)`；认证阶段 5s 读超时；收到 `AUTH_IN_PROGRESS` 时按 §6-F/§3.5 有界退避重试（第 1/2/3 次均不计失败次数；第 3 次耗尽产生 `AUTH_RETRY_EXHAUSTED` 内部事件并写非敏感通知文件；若主连接已成功则改为收到 `AUTH_FAILED`，立即清零 Token → `Reconnecting` 且不写耗尽通知）；清零 Token 后进入 `Reconnecting` | 未认证前发 `HELLO/PING/TOUCH/RESIZE/KEYFRAME_REQUEST`；用旧 Token 在 `AUTH_FAILED` 后重试 | 关闭 socket、清零失败 Token、`decoder.reset()`、隐藏光标 | UI 状态、`connection.send(ERROR)`（仅已认证）、通知文件（仅耗尽时） |
+| `Connecting`（Connecting/Reconnecting） | 持有已确认 Token，进入 1s 重连循环 | 收到 `CONFIG` 且解码器配置成功 → `Connected`；收到认证类 `ERROR`/`BYE`/IOException → 按 §7/§4 处理；超过 30s TTL 未完成认证 → `Reconnecting` | 连接 `127.0.0.1:port`；首条发 `AUTH(35B)`；认证阶段 5s 读超时；`AUTH_IN_PROGRESS` 按 §3.5 计数定义处理（首次连接尝试即计入，同一 Token 累计最多 3 次响应，第 1/2 次响应后 1s 退避重试、第 3 次响应即耗尽并清零 Token、写 `AUTH_RETRY_EXHAUSTED` 通知；主连接成功导致改收 `AUTH_FAILED` 时立即清零 Token → `Reconnecting` 且不写耗尽通知）；清零 Token 后进入 `Reconnecting` | 未认证前发 `HELLO/PING/TOUCH/RESIZE/KEYFRAME_REQUEST`；用旧 Token 在 `AUTH_FAILED` 后重试 | 关闭 socket、清零失败 Token、`decoder.reset()`、隐藏光标 | UI 状态、`connection.send(ERROR)`（仅已认证）、通知文件（仅耗尽时） |
 | `Connected`（Connected） | `AUTH` 已发出且收到 `CONFIG` | 收到 `BYE`/致命 `ERROR`/socket 断开 → `Reconnecting` 或 `Error` | `HELLO` 已发送；正常 `PING/TOUCH/RESIZE/KEYFRAME_REQUEST/ERROR`；接收 `CONFIG/FRAME/CURSOR/PONG` | 复用旧 Token 重连；忽略 `ERROR` | 断开时 stop/replace 解码器、清零 Token | UI 状态、Host（ERROR） |
 | `Reconnecting`（Reconnecting） | `AUTH_FAILED/AUTH_TIMEOUT/BYE/已认证连接断开` 后清零 Token；或 Activity 重建后无 Token | GUI 下发新 Token 并重启 Activity → `Waiting`；30s 无新 Token → `Error` | 显示状态；等待新 Token 文件 | 发起 TCP 连接；读取或缓存旧 Token | Token bytes 清零、socket 关闭、解码器 reset | UI 状态 |
 | `Error`（Error） | 不可恢复协议错误 / 不支持版本 / 交付或重连超时 | 用户通过 GUI 重新开始（Activity 重启） | 显示明确错误信息（不含 Token） | 任何自动重连 | 全部资源释放 | UI 状态 |
 
-### 3.5 `AUTH_RETRY_EXHAUSTED` 内部通知闭环（Android → GUI）
+### 3.5 `AUTH_IN_PROGRESS` 计数定义与 `AUTH_RETRY_EXHAUSTED` 内部通知闭环（Android → GUI）
+
+**`AUTH_IN_PROGRESS` 计数定义（全文档唯一真源；结合现有 `Connection.kt` `readLoop` 每轮失败后 `SystemClock.sleep(1000)` 的 1s 重连节奏）：**
+
+1. **计数单位**：同一 Token 生命周期内累计收到的 `ERROR(AUTH_IN_PROGRESS)` 响应次数 `inProgressCount`（初始 0，与 Host `failureCount` 相互独立，恒不计入失败次数）；仅 `AUTH_IN_PROGRESS` 使其 +1，认证成功、其他认证类错误或 GUI 替换 Token 时终止该计数。
+2. **首次连接尝试计入**：首次 TCP 认证连接（第 1 次发送 `AUTH`）若收到 `AUTH_IN_PROGRESS`，即为第 1 次响应（`inProgressCount=1`），不额外赠送尝试次数。
+3. **上限 3 次响应 / 2 次 1s 退避**：最多允许 **3 次 `AUTH_IN_PROGRESS` 响应**，对应最多 **3 次 TCP 认证连接尝试**；第 1、2 次响应后关闭当前 socket、保留 Token 与 `inProgressCount`，复用现有 1s 退避后发起下一次连接并重发 `AUTH`；第 3 次响应后**不再退避、不再重连**。
+4. **耗尽触发**：**第 3 次 `AUTH_IN_PROGRESS` 响应**时产生 `AUTH_RETRY_EXHAUSTED` 内部事件，清零内存 Token、关闭 socket → `Reconnecting`，并 best-effort 写非敏感通知文件。
+5. **主连接结果终止重试**：① 主连接认证成功 → Token 已消费，后续 `AUTH` 改收 `AUTH_FAILED`，Android 立即清零 Token → `Reconnecting`，**不写 `AUTH_RETRY_EXHAUSTED`、不再退避重试**（GUI 已在线，不生成新 Token）；② 主连接 5s 超时或认证完成前断开 → 认证槽释放，下一次 `AUTH` 可重新竞争，竞争成功则进入 `HELLO`/`Connected` 并清零 `inProgressCount`（不生成新 Token），若收到 `AUTH_TIMEOUT` 等认证类错误则按 §4/§6 清零 Token → `Reconnecting`、由 GUI 有界重发（不写耗尽通知）；③ 纯 socket 断开/IOException 且未收到 `AUTH_IN_PROGRESS` → `inProgressCount` 不变，沿用现有 1s 重连节奏，30s TTL 到期按 §4 处理。
 
 **现有机制核查与复用评估：** 三端现有/已设计的通知通道为 ① GUI→Host 继承 stdin 管道（Token/`DELIVERED`/`INVALIDATE`），② Host→GUI `Log.info` 行缓冲 stdout → `HostProcess.onLine` 主线程回调，③ Android→GUI 应用专属外部目录的非敏感 `sessionID` ack 文件 + GUI 250ms `adb shell cat` 轮询并 `adb shell rm -f`。通道 ③ 已具备「跨进程、无 Token、带代际标识、GUI 侧已有轮询与清理」四项能力，因此**最小可行方案为复用通道 ③ 的文件通知模式**，不新增 TCP 消息类型/错误码、不经 Host 中转、不引入 socket 或新 IPC 框架。
 
 | 项 | 冻结规则 |
 |---|---|
-| 触发条件 | Android 连续第 3 次收到 `ERROR(AUTH_IN_PROGRESS)`（即 1s 退避重试 3 次仍被拒）→ 产生内部状态事件 `AUTH_RETRY_EXHAUSTED`；清零内存 Token、关闭 socket → `Reconnecting`；best-effort 写通知文件。若期间主连接成功导致改为收到 `AUTH_FAILED`，按 §6-F 直接清零 Token → `Reconnecting`，**不写**该通知文件 |
+| 触发条件 | Android 在同一 Token 内累计**第 3 次**收到 `ERROR(AUTH_IN_PROGRESS)`（第 1、2 次仅 1s 退避重试，不写通知）→ 产生内部状态事件 `AUTH_RETRY_EXHAUSTED`；清零内存 Token、关闭 socket → `Reconnecting`；best-effort 写通知文件。若期间主连接成功导致改为收到 `AUTH_FAILED`，按 §6-F 直接清零 Token → `Reconnecting`，**不写**该通知文件 |
 | 通知载体 | 与 ack 同目录 `.jandmac-session.retry-exhausted`，内容仅一行 `<sessionID>`（16 hex + 换行），**绝不含 Token**；`sessionID` 是每次 `Creating`/`bumpGeneration()` 与有界重发时新生成的 8 字节非敏感值，与 GUI `generation` 一一对应，充当通知代际令牌 |
 | GUI 读取 | 在既有 ack 轮询循环（250ms）中以同一组 `adb shell cat` 检查该通知文件；匹配 `sessionID` 后立即 `adb shell rm -f` 删除，并置 `(sessionID, generation)` 的 `retryExhaustedHandled = true` 去重；不新增常驻监听线程 |
 | 有效性门控 | 仅当 `sessionID == currentSessionID` 且 `isCurrent(attempt)` 为真，且当前会话有效（GUI 非 `Stopping`/`Failed`、Host 进程存活、`activeSerial` 在线、未收到 `AUTH_TOKEN_EXPIRED`、未进入 `SessionOnline`）时，才进入主连接结果判定 |
@@ -158,7 +166,7 @@ Created / Delivered / Authenticating ──TTL到期 / GUI替换 / GUI停止 / H
 | 旧 generation 通知 | `sessionID` 不匹配或 `isCurrent(attempt)` 为假 → 直接删除文件并忽略，不生成新 Token、不写 `INVALIDATE`、不影响新会话 |
 | 失败计数与线协议 | `AUTH_IN_PROGRESS` 与此通知均**不计入失败次数**；通知不发送给 Host，Host 的 `AUTH_IN_PROGRESS`/`AUTH_FAILED` 判定与 Token 状态机不受影响；不新增 TCP 消息类型、错误码或协议头 |
 
-**最小改动落点（M5-007C，不新增框架）：** Android 在 `Connection.kt` 的 `AUTH_IN_PROGRESS` 退避计数器达到 3 时发内部回调给 `MainActivity`（复用现有 UI 状态回调路径）写通知文件；GUI 在 `AppState.runStart` 既有 ack 轮询中检查该文件，经 `isCurrent(attempt)` 与 `sessionID` 校验后复用既有有界重发路径（§5.3 Token 替换流程），无需改动 Host 协议层。
+**最小改动落点（M5-007C，不新增框架）：** Android 在 `Connection.kt` 的 `AUTH_IN_PROGRESS` 响应计数 `inProgressCount` 达到 3 时发内部回调给 `MainActivity`（复用现有 UI 状态回调路径）写通知文件；GUI 在 `AppState.runStart` 既有 ack 轮询中检查该文件，经 `isCurrent(attempt)` 与 `sessionID` 校验后复用既有有界重发路径（§5.3 Token 替换流程），无需改动 Host 协议层。
 
 ---
 
@@ -247,7 +255,7 @@ GUI                          Host (stdin)                  Android (dev.jandmac)
 | Android 内存 | `token[32]` | 进程内私有 | `onCreate` 载入；发送 `AUTH` 后 / `Reconnecting` / `Error` 时清零 | 进程退出即消失 |
 | stdout 日志 / `host.log` / GUI 日志 | 状态行与错误码，**无 Token** | 现有日志权限 | 普通运行 | 禁止输出 Token 十六进制、字节数组、Base64 或 `AUTH` 载荷 |
 
-**Token 替换流程：** GUI 生成新 Token 时先 `bumpGeneration()` 并生成新的非敏感 `sessionID`（与 `generation` 一一对应），向 Host stdin 写 `INVALIDATE\n`（旧 Token 立即失效）再写新 Token 首行格式 `<64 hex>\n`（Host 重置 `Created`/`failureCount=0`/`delivered=false`/TTL 30s），随后按 §5.2 步骤 5–10 用新 `sessionID` 交付并重启 Android Activity 读取新 Token。旧 Token 在新 Token 生成瞬间即失效，不存在双有效 Token 窗口；旧 generation 的 ack 与 `AUTH_RETRY_EXHAUSTED` 通知均因 `sessionID` 不匹配被丢弃。
+**Token 替换流程与 generation / attempt 生命周期：** GUI 每次生成替换 Token 时先 `bumpGeneration()` 得到新 `attempt`（即新 `generation`），并生成新的非敏感 `sessionID`，二者**一一对应**；向 Host stdin 写 `INVALIDATE\n`（旧 Token 立即失效）再写新 Token 首行格式 `<64 hex>\n`（Host 重置 `Created`/`failureCount=0`/`delivered=false`/TTL 30s），随后按 §5.2 步骤 5–10 用新 `sessionID` 交付并重启 Android Activity 读取新 Token。旧 Token 在新 Token 生成瞬间即失效，不存在双有效 Token 窗口；**旧 `attempt` 及其全部异步回调**（ack 轮询、`AUTH_RETRY_EXHAUSTED` 通知轮询、Host stdout `onLine` 状态行、有界重发与停止回调）**同时全部失效**，新 Token 的交付、ack 轮询、通知轮询和 Host stdout 回调一律绑定新 `attempt`；旧 generation 的迟到回调必须经 `isCurrent(attempt)` 拒绝，不得修改新 Token、新状态或触发第二次重发。**有界重发预算按每次 `start()` 最多 1 次计算并绑定 `start()` 而非 `attempt`**，`bumpGeneration()` 不重置该预算；同一 `start()` 内由重发产生的新 generation 不再享有新的重发次数。
 
 ---
 
@@ -334,10 +342,11 @@ Host: 主连接 A 占认证槽；RejectOnly 连接 B → ERROR(AUTH_IN_PROGRESS)
   ├─ A 认证成功 → Token Authenticated 并消费；此后所有连接（含 B 重试）一律 RejectOnly ERROR(AUTH_FAILED)
   ├─ A 5s 超时或认证完成前断开 → 释放认证槽，Token 退回 Delivered（计数不重置）；后续连接重新竞争
   └─ A 仍在认证 → 其他连接继续 ERROR(AUTH_IN_PROGRESS)
-Android(B): 第 1/2/3 次收到 AUTH_IN_PROGRESS 时均保留 Token（未消费、未计次），关闭 B，退避 1s
-  ├─ 若期间主连接成功，B 改为收到 AUTH_FAILED → 清零 Token → Reconnecting（不写耗尽通知）
-  ├─ 重试成功（A 超时/断开后竞争成功）→ 无新 Token，继续 HELLO/Connected
-  └─ 第 3 次仍被 AUTH_IN_PROGRESS 拒 → 产生 AUTH_RETRY_EXHAUSTED 内部事件：
+Android(B): 同一 Token 累计 AUTH_IN_PROGRESS 响应计数 inProgressCount（首次连接尝试即计入；上限 3 次响应）
+  ├─ 第 1/2 次响应：保留 Token（未消费、未计次），关闭 B，1s 退避后重发 AUTH（全程仅 2 次 1s 退避）
+  ├─ 若期间主连接成功，B 改为收到 AUTH_FAILED → 清零 Token → Reconnecting（不写耗尽通知、不再重试）
+  ├─ A 超时/断开后槽释放，B 竞争成功 → 无新 Token，继续 HELLO/Connected，inProgressCount 清零
+  └─ 第 3 次响应（不再退避、不再重连）→ 产生 AUTH_RETRY_EXHAUSTED 内部事件：
        清零 Token → Reconnecting；best-effort 写 .jandmac-session.retry-exhausted（仅 sessionID）
 GUI: 收到单条 AUTH_IN_PROGRESS 仅记警告日志，不作废 Token、不生成新 Token（避免并发拒绝制造 Token 抖动/DoS）
      ├─ 250ms 轮询读到 retry-exhausted → 校验 sessionID + isCurrent(attempt) + 当前会话有效，删文件并去重
@@ -348,7 +357,7 @@ GUI: 收到单条 AUTH_IN_PROGRESS 仅记警告日志，不作废 Token、不生
      └─ 主连接已超时/断开、槽释放 → 同上按有界重发预算（每 start() 至多 1 次）生成新 Token；耗尽 → .failed
 ```
 
-- **Token**：前 3 次退避**可复用同一 Token**（`AUTH_IN_PROGRESS` 不计失败次数）；主连接成功或重试耗尽且槽释放后**由 GUI 决定是否新 Token**（主连接已成功 / 槽释放后重试成功均不生成新 Token，三次耗尽且无在线会话才生成）；**认证槽**：仅在主连接超时/认证前断开后释放竞争，主连接成功后永久转绑定；**显示器**：不受影响。
+- **Token**：前 3 次 `AUTH_IN_PROGRESS` 响应**可复用同一 Token**（不计失败次数；计数定义见 §3.5：首次计入、3 次响应上限、2 次 1s 退避、第 3 次响应即耗尽）；主连接成功或重试耗尽且槽释放后**由 GUI 决定是否新 Token**（主连接已成功 / 槽释放后重试成功均不生成新 Token，第 3 次响应耗尽且无在线会话才生成）；**认证槽**：仅在主连接超时/认证前断开后释放竞争，主连接成功后永久转绑定；**显示器**：不受影响。
 - **并发连接与主连接关系**：B 表示并发竞争连接；若主连接 A 已成功并进入 `SessionOnline`，GUI 不因 B 的 `AUTH_FAILED` 或耗尽通知生成新 Token，也不会把 A 的在线会话拉下线（通知闭环详见 §3.5）。
 
 ### G. Token 交付成功但 Android 未及时发起连接
@@ -385,7 +394,7 @@ GUI: 仅记录状态；若 30s TTL 到期 → 按场景 G 失败；若宽限期�
 | C Host 异常退出重启 | 是 | 不跨进程复用，`ensureOnline` 校验/重建 | Host Token 随进程消失 |
 | D GUI 主动停止 | 是 | 销毁 | 三端清零 |
 | E 收到 AUTH_FAILED | 是（GUI 有界重发 1 次） | 未建屏则无；宽限期按 10s | 失败 +1，第 3 次作废 |
-| F 收到 AUTH_IN_PROGRESS | 前 3 次退避可复用；主连接成功或槽释放后重试成功均不生成；三次耗尽且无在线会话时由 GUI 有界重发生成（§3.5） | 不受影响 | 不计次、不改变状态；主连接成功→后续 AUTH_FAILED，超时/断开→槽释放可竞争；耗尽通知仅 Android→GUI 内部事件 |
+| F 收到 AUTH_IN_PROGRESS | 同一 Token 前 3 次响应（首次计入、2 次 1s 退避）可复用；主连接成功或槽释放后重试成功均不生成；第 3 次响应耗尽且无在线会话时由 GUI 有界重发生成（§3.5） | 不受影响 | 不计次、不改变状态；主连接成功→后续 AUTH_FAILED，超时/断开→槽释放可竞争；耗尽通知仅 Android→GUI 内部事件 |
 | G 交付后未连接 | TTL 到期作废 | 未创建 | Host 30s TTL 到期 |
 | H AUTH 前断开 | 未收 AUTH 错误可复用；收 TIMEOUT 后是 | 宽限期内复用，超时销毁 | 计数不重置、槽释放 |
 
@@ -407,7 +416,7 @@ GUI: 仅记录状态；若 30s TTL 到期 → 按场景 G 失败；若宽限期�
 | `0x0001` | `AUTH_REQUIRED` | H→A | 未认证连接收到 `AUTH` 以外消息 | 发 ERROR + 关连接；无副作用；不计次 | 清零 Token → `Error`（客户端状态机错误，不自动重试） | 日志错误；等待用户重启 |
 | `0x0002` | `AUTH_FAILED` | H→A | Token 不匹配 / 已消费 / 已失效 | 合法不匹配计次（<3 保留 Token，=3 作废）；消费/失效 Token 不计次；发 ERROR + 关闭当前 TCP | 清零 Token → `Reconnecting`（禁止旧 Token 重连） | 有界重发新 Token 一次；耗尽 → `.failed` |
 | `0x0003` | `AUTH_TIMEOUT` | H→A | accept 后 5s 内未完成认证 | 发 ERROR + 关连接；释放认证槽；不计次 | 清零 Token → `Reconnecting` | 有界重发新 Token 一次 |
-| `0x0004` | `AUTH_IN_PROGRESS` | H→A | 主连接仍在认证（认证槽被占用）时的并发连接 | RejectOnly 发 ERROR + 关该连接；不计次、不改 Token 状态；主连接成功后后续连接改发 `AUTH_FAILED`，主连接超时/断开后释放槽 | 保留 Token，退避 1s，≤3 次重试；主连接成功收到 `AUTH_FAILED` 或耗尽 → `Reconnecting`；第 3 次耗尽产生 `AUTH_RETRY_EXHAUSTED` 内部事件并写通知文件（§3.5） | 警告日志，**不作废 Token、不生成新 Token**；仅当收到有效 `AUTH_RETRY_EXHAUSTED` 通知且当前会话有效、主连接不在认证时按有界重发生成新 Token（§3.5） |
+| `0x0004` | `AUTH_IN_PROGRESS` | H→A | 主连接仍在认证（认证槽被占用）时的并发连接 | RejectOnly 发 ERROR + 关该连接；不计次、不改 Token 状态；主连接成功后后续连接改发 `AUTH_FAILED`，主连接超时/断开后释放槽 | `inProgressCount` 从首次尝试计入，同一 Token 上限 3 次响应：第 1/2 次响应后 1s 退避重试，第 3 次响应立即清零 Token → `Reconnecting`、产生 `AUTH_RETRY_EXHAUSTED` 内部事件并写通知文件（§3.5）；主连接成功改收 `AUTH_FAILED` 则直接清零 Token → `Reconnecting`，不写通知、不再重试 | 警告日志，**不作废 Token、不生成新 Token**；仅当收到有效 `AUTH_RETRY_EXHAUSTED` 通知且当前会话有效、主连接不在认证时按有界重发生成新 Token（§3.5） |
 | `0x0010` | `UNSUPPORTED_VERSION` | H→A | `HELLO.version` 不受支持 / 旧 Host 不支持 v3 | 发 ERROR + BYE + 关连接；停流清理 | 清零 Token → `Error`（不得按 v1/v2 解析 CONFIG） | `.failed("协议版本不受支持")` |
 | `0x0011` | `MALFORMED_MESSAGE` | 双向 | 长度/字段范围/尾随字节/未知类型/畸形 AUTH | 发 ERROR + 关连接；不计次；无副作用 | A→H 发送后关闭等待；H→A 收到则清零 Token → `Error` | 错误日志；`.failed` |
 | `0x0012` | `UNEXPECTED_MESSAGE` | H→A | 状态矩阵不允许的消息（如未认证 `TOUCH`、重复 `HELLO`） | 发 ERROR + 关连接；不计次；无副作用 | 清零 Token → `Error` | 错误日志；`.failed` |
@@ -466,12 +475,12 @@ GUI: 仅记录状态；若 30s TTL 到期 → 按场景 G 失败；若宽限期�
 | T-17 | 严格校验与分帧边界 | N1–N24、§3 分帧 | S/K | 全量 N 向量按 PROTOCOL §7 拒绝；短读/粘包/跨包/零载荷/EOF 正确分帧；不分配 >16 MiB |
 | T-18 | ERROR 传递失败与敏感信息 | §7.1、§7.2 | S/I/R | 对端在 ERROR 写出前关闭 → 不阻塞清理、无崩溃；日志/ERROR 文本扫描无 Token 字节或编码串 |
 | T-19 | ERROR 错误码状态转换 | §7.2 矩阵 | K/I | Android 对 `AUTH_REQUIRED/AUTH_FAILED/AUTH_TIMEOUT/AUTH_IN_PROGRESS/UNSUPPORTED_VERSION/MALFORMED_MESSAGE/UNEXPECTED_MESSAGE/MESSAGE_TOO_LARGE/BYE/ENCODER_*/CAPTURE_FAILED/DISPLAY_TERMINATED/INTERNAL_ERROR` 按矩阵迁移；Host 对 `DECODER_*` 按 M5-009 处理 |
-| T-20 | 场景 F：AUTH_IN_PROGRESS 第 1/2/3 次拒绝与后续行为 | §3.3、§3.5、§6-F、O10 | K/I | 主连接 A 认证中：B 第 1、2、3 次收到 `AUTH_IN_PROGRESS` 均保留 Token、关闭连接、1s 退避，不计失败次数、Host Token 状态与槽不变；A 成功 → 后续连接改收 `AUTH_FAILED`，**不触发新 Token 生成**；A 超时/断开 → 槽释放，B 竞争成功 → **不触发新 Token 生成**，继续 HELLO/Connected；第 3 次仍耗尽 → B 清零 Token → `Reconnecting`，产生 `AUTH_RETRY_EXHAUSTED` 内部事件（§3.5） |
+| T-20 | 场景 F：AUTH_IN_PROGRESS 计数（无 off-by-one）与主连接结果后续行为 | §3.3、§3.5、§6-F、O10 | K/I | 主连接 A 认证中：B 首次连接尝试即计入 `inProgressCount=1`（无额外赠送尝试）；第 1、2 次 `AUTH_IN_PROGRESS` 响应均保留 Token、关闭连接、1s 退避后重发 `AUTH`（全程仅 2 次退避），不计失败次数、Host Token 状态与槽不变，**不写耗尽通知**；**第 3 次响应**立即清零 Token → `Reconnecting`、产生 `AUTH_RETRY_EXHAUSTED` 内部事件并写通知文件，**不再退避/重连**（验收恰好 3 次响应、3 次认证连接尝试、不发生第 4 次连接）；A 成功 → 后续改收 `AUTH_FAILED`，**不触发新 Token 生成**、不写耗尽通知；A 超时/断开 → 槽释放，B 竞争成功 → **不触发新 Token 生成**、继续 HELLO/Connected 并清零 `inProgressCount` |
 | T-21 | 10s 宽限与新 Token 交付协同 | 场景 A/B/H | I/R | 认证后断开 10s 内完成新 Token 交付与认证 → `ensureOnline` 复用虚拟屏；超时销毁 |
 | T-22 | CONFIG 布局协商 | PROTOCOL §3.1、§5.3、N7/N16/N17 | S/K/I | v3 认证路径按 v3 解析；旧 Host 不支持 AUTH 时 Android 报明确错误，不按本地常量误解析 |
 | T-23 | GUI `.running` 时机（AUTHENTICATED vs SESSION_ONLINE） | §2.1、§3.2、§8、§12 | S/I/R | `AUTH_OK` 后 `GuiAuthState.authenticated` 且 `phase` 仍 `.starting`；`HELLO` 校验失败或 `startStream()` 失败不输出 `SESSION_ONLINE`、不进入 `.running`；仅 `SESSION_ONLINE` 且 `isCurrent(attempt)` 有效时设 `.running` 并应用排列；过期 generation 回调被忽略 |
-| T-24 | `AUTH_RETRY_EXHAUSTED` 通知闭环与新 Token 生成 | §3.2、§3.5、§5.1、§6-F、§7.2 | S/K/I/R | 第 3 次耗尽后 Android 产生 `AUTH_RETRY_EXHAUSTED`、清零 Token 并 best-effort 写仅含 `sessionID` 的通知文件（无 Token）；GUI 250ms 轮询校验 `sessionID` + `isCurrent(attempt)` + 当前会话有效后删文件并去重；主连接已成功 → 忽略、不生成新 Token；主连接仍在认证 → 缓冲并等待结果（≤5s），期间不写 `INVALIDATE`、不改 Host 认证槽/Token 状态/失败计数，A 成功则丢弃，A 超时/断开槽释放且预算未耗尽 → 作废旧 Token、生成新 Token/新 `sessionID` 并按 §5.3 重新交付；预算耗尽 → `.failed`；通知写/读失败由 30s TTL 到期兜底 |
-| T-25 | 旧 generation 与重复 `AUTH_RETRY_EXHAUSTED` 通知隔离 | §3.5、§5.3 | S/I | 旧 `sessionID`/旧 generation 通知文件被删除并忽略，不生成新 Token、不写 `INVALIDATE`、不影响新会话；同一 `(sessionID, generation)` 重复通知被去重，不重复生成 Token；有界重发预算（每 `start()` 至多 1 次）为第二道防线 |
+| T-24 | `AUTH_RETRY_EXHAUSTED` 通知闭环与新 Token 生成 | §3.2、§3.5、§5.1、§5.3、§6-F、§7.2 | S/K/I/R | **恰好第 3 次 `AUTH_IN_PROGRESS` 响应**（第 1、2 次均不触发）后 Android 产生 `AUTH_RETRY_EXHAUSTED`、清零 Token 并 best-effort 写仅含 `sessionID` 的通知文件（无 Token）；GUI 250ms 轮询校验 `sessionID` + `isCurrent(attempt)` + 当前会话有效后删文件并去重；主连接已成功 → 忽略、不生成新 Token；主连接仍在认证 → 缓冲并等待结果（≤5s），期间不写 `INVALIDATE`、不改 Host 认证槽/Token 状态/失败计数，A 成功则丢弃，A 超时/断开槽释放且预算未耗尽 → 作废旧 Token、`bumpGeneration()` 生成新 `attempt`/新 `sessionID` 并按 §5.3 重新交付；预算耗尽 → `.failed`；通知写/读失败由 30s TTL 到期兜底；**新 Token 生成后旧 `attempt` 的 ack/通知轮询与 Host stdout 迟到回调被 `isCurrent(attempt)` 忽略，不改新 Token/新状态** |
+| T-25 | 旧 generation、重复通知与重发预算隔离 | §3.5、§5.3 | S/I | 旧 `sessionID`/旧 generation 通知文件被删除并忽略，**旧 sessionID 通知不能影响新 Token**、不写 `INVALIDATE`、不影响新会话；同一 `(sessionID, generation)` 重复通知被去重，不重复生成 Token；旧 `attempt` 的 Host stdout 迟到回调不修改新 Token、新状态或触发第二次重发；**`bumpGeneration()` 不重置有界重发预算**（预算按每次 `start()` 最多 1 次、绑定 `start()` 而非 `attempt`，同一 `start()` 内新 generation 的后续耗尽/失败不再重发） |
 
 **测试落地要求：** Swift 侧覆盖 T-01..T-11、T-14..T-19、T-21..T-25 的协议与 AuthGate 单元测试（不启动真实显示器/采集）；Kotlin 侧覆盖 T-01、T-10、T-17、T-19、T-20、T-22、T-24（耗尽事件与通知写入）；集成测试用主机回环模拟客户端覆盖 T-01..T-11、T-14、T-16、T-18、T-20、T-21、T-23..T-25；OPD2413 真机覆盖 T-01、T-06、T-12..T-15、T-18、T-21、T-23、T-24（通知文件读写权限与 250ms 轮询）及 USB 稳定性。实现后同步更新 `PROTOCOL-TEST-VECTORS.md` 的状态标记。
 
@@ -481,7 +490,7 @@ GUI: 仅记录状态；若 30s TTL 到期 → 按场景 G 失败；若宽限期�
 
 | # | 问题 | 当前冻结处理 | 需人工决策 / 验证 |
 |---|---|---|---|
-| Q1 | **新决策待审核**：AUTH 超时与 AUTH 前断开不计失败次数；新增 `TokenTTL=30s`、`TokenDeliveryTimeout=10s`；`AUTH_IN_PROGRESS` 客户端退避最多 3 次 | 作为 M5-007A 推荐决策写入本文；均属 M0-004 明确留待 M5-007 的开放项，未修改已确认决策 | 审核确认后方可进入 M5-007B |
+| Q1 | **新决策待审核**：AUTH 超时与 AUTH 前断开不计失败次数；新增 `TokenTTL=30s`、`TokenDeliveryTimeout=10s`；`AUTH_IN_PROGRESS` 同一 Token 最多 3 次响应（首次尝试计入、2 次 1s 退避，第 3 次响应即耗尽，§3.5） | 作为 M5-007A 推荐决策写入本文；均属 M0-004 明确留待 M5-007 的开放项，未修改已确认决策；本次仅澄清计数语义，不改变“3 次拒绝耗尽”的原意图 | 审核确认后方可进入 M5-007B |
 | Q2 | **USB 10s 宽限适用范围（需项目负责人决策）**：物理 USB 拔插后 GUI 约 3s 检测并结束会话（`AppState.applyScan` 1.5s×2≈3s 现有行为），而 Host 已认证 TCP 断开后保留 10s 虚拟显示器宽限 | **不修改现有 GUI 设备丢失检测行为**：物理拔插（`adb devices` 丢失 `activeSerial`）约 3s 停止、销毁显示器、必须新 Token；反向通道瞬断但设备仍在线时才使用 Host 10s 宽限。两者分属 ADB 设备在线性检测与 TCP 会话宽限，适用条件不同，物理拔插不等待 10s（见 §6-A） | 是否让物理 USB 拔插也等待完整 10s（属 GUI 设备丢失检测行为变更，不得擅自改变 M0-003 已确认决策） |
 | Q3 | `/sdcard/Android/data/dev.jandmac/files/` 在 OPD2413（Android 16）上 `adb push`、应用读删、ack 文件 `adb shell cat/rm` 权限 | 采用 `ARCHITECTURE.md` §6.3 既有目录方案 + ack 文件 | M5-007C/D 真机验证；若 `adb shell` 无法读写 ack，需人工选择替代确认方式（不新增 IPC 框架） |
 | Q4 | 未认证连接的轻度 DoS（占用 5s 认证槽、拒绝并发可达 5s 延迟） | 单认证槽 + 5s 超时 + 30s TTL + RejectOnly 上限；不加全局速率限制 | 视 M5-008/M5-010 真机表现决定是否增加简单速率限制 |
@@ -506,7 +515,7 @@ GUI: 仅记录状态；若 30s TTL 到期 → 按场景 G 失败；若宽限期�
 | D10 独立 SwiftUI 窗口；Android 最小状态 UI；Host 侧手势识别 | GUI 沿用 `AppPhase`；Android 五态定义对应 D10；输入分工不变 | 一致 |
 | D11 macOS 26.x Apple Silicon + Android 16 OPD2413 基线 | 真机测试均在此基线 | 一致 |
 | `PROTOCOL.md` §5.2 / §5.2.1 已确认规则（3 次失败、跨 TCP 累计、并发不计次、AUTH 5s、成功即消费、认证后断开失效） | 全部保留；仅补齐文档留待 M5-007 的超时计次、TTL、交付超时、确认机制 | 一致 |
-| **变更建议** | **无。** 历次审核修订（T-08、AUTH_OK 语义、GUI running 时机、AUTH_IN_PROGRESS 后续行为、3s vs 10s 适用范围、GUI `Delivered` 状态冲突修正与 `AUTH_RETRY_EXHAUSTED` 内部通知闭环）均为文档级澄清/内部编排细化，未修改线格式、未新增 TCP 消息类型/错误码、未引入新 IPC 框架、未改变 M0-003/M0-004 已确认决策。若 Q1 任一新决策或 Q2 GUI 行为变更未被批准，应在进入 M5-007B 前提出 | — |
+| **变更建议** | **无。** 历次审核修订（T-08、AUTH_OK 语义、GUI running 时机、AUTH_IN_PROGRESS 后续行为、3s vs 10s 适用范围、GUI `Delivered` 状态冲突修正与 `AUTH_RETRY_EXHAUSTED` 内部通知闭环、`AUTH_IN_PROGRESS` 计数定义与 generation/attempt 生命周期澄清）均为文档级澄清/内部编排细化，未修改线格式、未新增 TCP 消息类型/错误码、未引入新 IPC 框架、未改变 M0-003/M0-004 已确认决策。若 Q1 任一新决策或 Q2 GUI 行为变更未被批准，应在进入 M5-007B 前提出 | — |
 
 ---
 
