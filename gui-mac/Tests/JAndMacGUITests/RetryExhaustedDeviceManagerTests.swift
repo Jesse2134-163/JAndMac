@@ -185,4 +185,120 @@ final class RetryExhaustedDeviceManagerTests: XCTestCase {
         }
         XCTAssertTrue(logLines(log).isEmpty, "no adb call may be made for an empty serial")
     }
+
+    // MARK: R1 error classification (adb transport errors vs explicit missing target file)
+
+    func testReadRetryExhaustedDeviceNotFoundThrowsInsteadOfNil() throws {
+        let adb = try makeFakeAdb("""
+        #!/bin/sh
+        echo "error: device 'SERIAL1' not found" >&2
+        exit 1
+        """)
+        XCTAssertThrowsError(try DeviceManager.readRetryExhausted(adb: adb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedReadFailed = error else {
+                return XCTFail("expected retryExhaustedReadFailed, got \(error)")
+            }
+            XCTAssertTrue(error.localizedDescription.contains("not found"))
+        }
+    }
+
+    func testReadRetryExhaustedDeviceOfflineThrowsInsteadOfNil() throws {
+        let adb = try makeFakeAdb("""
+        #!/bin/sh
+        echo "error: device offline" >&2
+        exit 1
+        """)
+        XCTAssertThrowsError(try DeviceManager.readRetryExhausted(adb: adb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedReadFailed = error else {
+                return XCTFail("expected retryExhaustedReadFailed, got \(error)")
+            }
+        }
+    }
+
+    func testReadRetryExhaustedOtherCatErrorThrows() throws {
+        let adb = try makeFakeAdb("""
+        #!/bin/sh
+        echo "cat: \(DeviceManager.sessionRetryExhaustedPath): Permission denied" >&2
+        exit 1
+        """)
+        XCTAssertThrowsError(try DeviceManager.readRetryExhausted(adb: adb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedReadFailed = error else {
+                return XCTFail("expected retryExhaustedReadFailed, got \(error)")
+            }
+        }
+    }
+
+    func testReadRetryExhaustedMissingMessageForDifferentPathThrows() throws {
+        // A missing-file message that does not name the exact target path must not be trusted.
+        let adb = try makeFakeAdb("""
+        #!/bin/sh
+        echo "cat: /sdcard/Android/data/dev.jandmac/files/.other-file: No such file or directory" >&2
+        exit 1
+        """)
+        XCTAssertThrowsError(try DeviceManager.readRetryExhausted(adb: adb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedReadFailed = error else {
+                return XCTFail("expected retryExhaustedReadFailed, got \(error)")
+            }
+        }
+    }
+
+    func testReadRetryExhaustedCommandLaunchFailureThrowsReadFailed() throws {
+        let missingAdb = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jandmac-missing-adb-\(UUID().uuidString)")
+        XCTAssertThrowsError(try DeviceManager.readRetryExhausted(adb: missingAdb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedReadFailed = error else {
+                return XCTFail("expected retryExhaustedReadFailed, got \(error)")
+            }
+        }
+    }
+
+    func testRemoveRetryExhaustedDeviceNotFoundThrows() throws {
+        let adb = try makeFakeAdb("""
+        #!/bin/sh
+        echo "error: device 'SERIAL1' not found" >&2
+        exit 1
+        """)
+        XCTAssertThrowsError(try DeviceManager.removeRetryExhaustedFile(adb: adb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedRemoveFailed = error else {
+                return XCTFail("expected retryExhaustedRemoveFailed, got \(error)")
+            }
+        }
+    }
+
+    func testRemoveRetryExhaustedDeviceOfflineThrows() throws {
+        let adb = try makeFakeAdb("""
+        #!/bin/sh
+        echo "error: device offline" >&2
+        exit 1
+        """)
+        XCTAssertThrowsError(try DeviceManager.removeRetryExhaustedFile(adb: adb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedRemoveFailed = error else {
+                return XCTFail("expected retryExhaustedRemoveFailed, got \(error)")
+            }
+        }
+    }
+
+    func testRemoveRetryExhaustedNonZeroWithMissingTextStillThrows() throws {
+        // Text-based tolerance is gone: only exit status 0 counts as success.
+        let adb = try makeFakeAdb("""
+        #!/bin/sh
+        echo "rm: \(DeviceManager.sessionRetryExhaustedPath): No such file or directory" >&2
+        exit 1
+        """)
+        XCTAssertThrowsError(try DeviceManager.removeRetryExhaustedFile(adb: adb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedRemoveFailed = error else {
+                return XCTFail("expected retryExhaustedRemoveFailed, got \(error)")
+            }
+        }
+    }
+
+    func testRemoveRetryExhaustedCommandLaunchFailureThrowsRemoveFailed() throws {
+        let missingAdb = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jandmac-missing-adb-\(UUID().uuidString)")
+        XCTAssertThrowsError(try DeviceManager.removeRetryExhaustedFile(adb: missingAdb, serial: "SERIAL1")) { error in
+            guard case DeviceError.retryExhaustedRemoveFailed = error else {
+                return XCTFail("expected retryExhaustedRemoveFailed, got \(error)")
+            }
+        }
+    }
 }

@@ -223,35 +223,59 @@ enum DeviceManager {
         }
     }
 
+    /// Returns true only when the failed `cat` output explicitly names the exact target file
+    /// together with a missing-file reason, e.g.
+    /// `cat: /sdcard/.../.jandmac-session.retry-exhausted: No such file or directory`.
+    /// Generic adb transport errors such as `error: device 'X' not found` or
+    /// `error: device offline` do not mention the target path and therefore never match.
+    private static func isExplicitMissingTargetFile(_ result: ShellResult, path: String) -> Bool {
+        let lower = result.combined.lowercased()
+        let target = path.lowercased()
+        guard lower.contains(target) else { return false }
+        let markers = [
+            target + ": no such file or directory",
+            target + ": no such file",
+            target + ": does not exist",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     /// Reads the raw retry-exhausted notice file, or nil when the file does not exist.
     /// Content is returned verbatim (never trimmed or normalized); validation belongs to
-    /// `RetryExhaustedValidator`. Any other adb failure is thrown distinctly so callers never
-    /// mistake a broken adb for an absent notice. The content is never logged here.
+    /// `RetryExhaustedValidator`. Only an explicit "target path: missing" cat error yields nil;
+    /// adb transport errors (device not found/offline, timeouts, permission errors, ...) are
+    /// always thrown so callers never mistake a broken adb for an absent notice. The content is
+    /// never logged here.
     static func readRetryExhausted(adb: URL, serial: String) throws -> String? {
         guard !serial.isEmpty else { throw DeviceError.retryExhaustedReadFailed("设备序列号为空") }
-        let result = try runAdb(adb, ["-s", serial, "shell", "cat", sessionRetryExhaustedPath], timeout: 8)
+        let result: ShellResult
+        do {
+            result = try runAdb(adb, ["-s", serial, "shell", "cat", sessionRetryExhaustedPath], timeout: 8)
+        } catch {
+            throw DeviceError.retryExhaustedReadFailed(error.localizedDescription)
+        }
         if result.status == 0 { return result.stdout }
-        let text = compact(result)
-        let lower = text.lowercased()
-        if lower.contains("no such file") || lower.contains("does not exist") || lower.contains("not found") {
+        if isExplicitMissingTargetFile(result, path: sessionRetryExhaustedPath) {
             return nil
         }
-        throw DeviceError.retryExhaustedReadFailed(text)
+        throw DeviceError.retryExhaustedReadFailed(compact(result))
     }
 
     /// Deletes only the retry-exhausted notice file. Token and ACK files are never touched,
     /// `removeSessionFiles()` is not used, and removing an already-absent file succeeds
-    /// idempotently (`rm -f`). Any real adb/removal failure is thrown.
+    /// idempotently through `rm -f`'s zero exit status. Any non-zero exit (including adb
+    /// transport errors such as device not found/offline) or command failure is thrown.
     static func removeRetryExhaustedFile(adb: URL, serial: String) throws {
         guard !serial.isEmpty else { throw DeviceError.retryExhaustedRemoveFailed("设备序列号为空") }
-        let result = try runAdb(adb, ["-s", serial, "shell", "rm", "-f", sessionRetryExhaustedPath], timeout: 8)
-        if result.status == 0 { return }
-        let text = compact(result)
-        let lower = text.lowercased()
-        if lower.contains("no such file") || lower.contains("does not exist") || lower.contains("not found") {
-            return
+        let result: ShellResult
+        do {
+            result = try runAdb(adb, ["-s", serial, "shell", "rm", "-f", sessionRetryExhaustedPath], timeout: 8)
+        } catch {
+            throw DeviceError.retryExhaustedRemoveFailed(error.localizedDescription)
         }
-        throw DeviceError.retryExhaustedRemoveFailed(text)
+        guard result.status == 0 else {
+            throw DeviceError.retryExhaustedRemoveFailed(compact(result))
+        }
     }
 
     /// Best-effort cleanup after an unexpected host exit / disconnect.
