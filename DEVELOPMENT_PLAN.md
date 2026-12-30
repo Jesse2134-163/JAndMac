@@ -1,9 +1,12 @@
 # JAndMac — Development Plan
 
-**Version:** 1.0  
+**Version:** 1.1  
+**Last updated:** 2026-12-30 (M0-004 documentation sync from the M0-003 technical decisions)  
 **Project:** JAndMac  
 **Development Model:** Milestone-based AI-assisted development  
-**Primary Reference:** https://github.com/parag/macextend
+**Primary Reference:** https://github.com/parag/macextend  
+**Decision Record:** [`docs/adr/0001-v1-technical-baseline.md`](docs/adr/0001-v1-technical-baseline.md)  
+**Protocol / Architecture:** [`docs/PROTOCOL.md`](docs/PROTOCOL.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ---
 
@@ -39,6 +42,16 @@ The project will not attempt to implement every planned feature in the first rel
 - Request user confirmation before major architecture changes.
 
 Each task must produce a verifiable result.
+
+## 1.3 Current Baseline and Status (2026-12-30)
+
+- The repository at Git `main` `35ae202` already contains a functioning prototype whose feature scope is ahead of the original plan (roughly late-M4 / M5 prototype). It is the baseline going forward; do not restart from zero or re-port MacExtend.
+- **M0-001** (reference analysis): DONE — `docs/REFERENCE_ANALYSIS.md`, `docs/IMPLEMENTATION_GAP_REPORT.md`.
+- **M0-002** (original MacExtend runtime test): **WAIVED / EXEMPT** by the project owner; it is no longer a blocking condition for subsequent JAndMac development.
+- **M0-003** (technical direction review / architecture confirmation): DONE — `docs/M0-003-TECHNICAL-REVIEW.md`; decisions recorded in `docs/adr/0001-v1-technical-baseline.md`; architecture and SPEC updates delivered under M0-004.
+- **M0-004** (documentation synchronization): STATUS as tracked in this document's task list below; documentation baseline updated (SPEC, PROTOCOL, ARCHITECTURE, ADR, test vectors, README, BUILDING, AGENTS, PLAN). No source/build/script changes.
+- The original implementation milestones M1–M5 are **not retroactively marked DONE** here. Verification gaps, per-item status, and known issues are documented in `docs/IMPLEMENTATION_GAP_REPORT.md` and `docs/M0-003-TECHNICAL-REVIEW.md`. Remaining V1 hardening work is planned as M5-007 through M5-010 below.
+- Wi-Fi / `Transport` abstraction / `QUALITY` remain **M6 / V1.5**; stylus / keyboard / clipboard / multi-device remain **M7 / V2+**.
 
 ---
 
@@ -161,7 +174,9 @@ Acceptance:
 
 ## M0-002: Original Project Runtime Test
 
-Objective:
+Status: **WAIVED / EXEMPT** (project-owner decision, 2026-12-30). This task is no longer a blocking condition for subsequent JAndMac development. Reference behavior is covered by the source analysis in M0-001/M0-003; runtime claims about MacExtend itself are not made.
+
+Objective (historical):
 
 Run the original MacExtend project before implementing JAndMac.
 
@@ -192,29 +207,52 @@ Do not claim runtime compatibility based only on source inspection.
 
 ## M0-003: JAndMac Architecture Confirmation
 
+Status: **DONE** (2026-12-30). Technical direction review delivered as `docs/M0-003-TECHNICAL-REVIEW.md`; decisions confirmed by the project owner and recorded in `docs/adr/0001-v1-technical-baseline.md`. The originally listed deliverables (`docs/ARCHITECTURE.md`, updated `SPEC.md`) were produced under M0-004.
+
 Objective:
 
 Confirm the implementation approach.
 
-Tasks:
+Confirmed decisions (see ADR-0001):
 
-- Confirm Swift for macOS.
-- Confirm Kotlin for Android.
-- Confirm ScreenCaptureKit.
-- Confirm VideoToolbox.
-- Confirm MediaCodec.
-- Confirm USB + ADB Reverse.
-- Confirm protocol boundaries.
-- Confirm initial macOS and Android targets.
+- Swift for macOS; Kotlin for Android; ScreenCaptureKit; VideoToolbox; MediaCodec; USB + ADB Reverse.
+- 5-byte wire header (Type u8 + Length u32 BE + payload); v3↔v3 official protocol baseline; current `CONFIG` v3 + minimal `FRAME` accepted; `AUTH` + `ERROR` required in V1; strict validation + test vectors required.
+- USB per-session random token authentication before any side effect.
+- Explicit session failure propagation/cleanup with bounded retry once; HEVC→H.264 fallback; Android minimal state UI; independent SwiftUI window control center.
+- V1 support baseline: macOS 26.x Apple Silicon + Android 16 on OnePlus Pad 2 Pro (OPD2413); other platforms not formally committed.
+- Wi-Fi remains M6 / V1.5; no generic `Transport` abstraction in V1; no UDP.
+- M0-002 waived.
+
+## M0-004: Documentation Synchronization
+
+Status: **REVIEW** (awaiting project-owner review; documentation only, no source changes).
+
+Objective:
+
+Synchronize the requirements, protocol, architecture, product form, platform support matrix, version boundaries, and decision record with the confirmed M0-003 decisions.
+
+Scope:
+
+- Update `SPEC.md`, `DEVELOPMENT_PLAN.md`, `README.md`, `docs/BUILDING.md`, `AGENTS.md` (only where outdated project norms needed correction).
+- Add `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL-TEST-VECTORS.md`, `docs/adr/0001-v1-technical-baseline.md`.
+- Do **not** modify source code, build configuration, or runtime scripts; do not implement AUTH/ERROR/validation/codec fallback; do not create a Git commit.
+- Preserve valid existing technical details; keep historical test records with their dates and device environments; remove misleading version/compatibility/device-record contradictions.
 
 Deliverables:
 
-- docs/ARCHITECTURE.md
-- Updated SPEC.md if required.
+- Updated documents listed above.
+- Added protocol/architecture/ADR/test-vector documents.
+- A change report listing files, decision coverage, remaining conflicts, open issues, and the recommended next task.
 
-Milestone exit criteria:
+Acceptance:
 
-All major technical risks have an identified validation plan.
+- Documents are internally consistent with ADR-0001 and with each other.
+- No source/build/script files changed.
+- Project owner reviews and accepts the synchronized documentation baseline.
+
+---
+
+> M0 closes after M0-004 is accepted by the project owner. Do not start M5-007 or any implementation task automatically.
 
 ---
 
@@ -548,27 +586,24 @@ Acceptance:
 
 ## M3-003: Protocol Implementation
 
+Protocol reference: `docs/PROTOCOL.md` (V1 wire baseline). Vector list: `docs/PROTOCOL-TEST-VECTORS.md`.
+
 Tasks:
 
-1. Define message header.
-2. Define protocol version.
-3. Define message types.
-4. Define payload serialization.
-5. Implement length validation.
-6. Implement HELLO.
-7. Implement CONFIG.
-8. Implement FRAME.
-9. Implement PING/PONG.
-10. Implement BYE.
-11. Add protocol test vectors.
+1. Define the 5-byte message header: `Type u8`, `Length u32` big-endian, payload (no Magic/Version/Flags/Sequence; the 18-byte proposal is not used).
+2. Define protocol version v3; v3↔v3 is the official V1 baseline; v1/v2 clients are Host-side best-effort only if tested; no v3-client→old-Host compatibility promise; `CONFIG` layout chosen by negotiation/layout rule, never by a local version constant alone.
+3. Define message types: HELLO, RESIZE, TOUCH, KEYFRAME_REQUEST, PING, CONFIG, FRAME, PONG, BYE, CURSOR; V1 adds AUTH and ERROR (details in `docs/PROTOCOL.md`). STYLUS/QUALITY are not assigned in V1.
+4. Define payload serialization and strict validation: exact/minimum lengths, field ranges, trailing-byte rejection, message order/state matrix, unknown types rejected, 16 MiB upper bound checked before allocation.
+5. Implement HELLO (v3), CONFIG (v3 layout), FRAME (key + PTS + Annex B), PING/PONG, BYE, CURSOR (existing baseline) and V1 AUTH/ERROR (tracked in M5-007).
+6. Add protocol test vectors and automated tests (see `docs/PROTOCOL-TEST-VECTORS.md`).
 
 Acceptance:
 
-- Mac and Android parse identical messages.
-- Invalid messages are rejected.
-- Partial TCP reads are handled correctly.
-- Multiple messages in one TCP read are handled correctly.
-- Large payloads are bounded.
+- Mac and Android parse identical messages according to `docs/PROTOCOL.md`.
+- Invalid messages are rejected with the specified `ERROR`/cleanup behavior and covered by tests.
+- Partial TCP reads and multiple messages in one TCP read are handled correctly.
+- Large payloads are bounded at 16 MiB and validated before allocation.
+- Note: the `35ae202` baseline already implements the 5-byte framing and core messages, but not AUTH/ERROR or final strict validation; those remaining V1 requirements are tracked in M5-007.
 
 ## M3-004: Android MediaCodec Decoder
 
@@ -636,18 +671,25 @@ Acceptance:
 
 ## M3-006: Codec and Quality Fallback
 
+V1 scope (M0-003 decision; the full profile/level capability library and dynamic quality are deferred to V1.5/M6 and tracked by M5-009 for the remaining V1 work):
+
 Tasks:
 
 - HEVC preferred.
-- H.264 fallback.
-- Resolution negotiation.
-- Frame-rate negotiation.
-- Bitrate configuration.
-- Decoder capability checks.
+- H.264 fallback on encoder creation and runtime failure (bounded rebuild once, then explicit error).
+- Resolution and frame-rate selection from device pixel size / `maxFps` / user settings; basic target-resolution and encoding capability checks.
+- Bitrate configuration: automatic `0.18 × w × h × fps` clamped 12–80 Mbps, or manual Mbps.
+- Basic decoder capability checks (hardware H.264/HEVC mask) and decoder configure/runtime failure feedback via `ERROR`; Host tries H.264 or explicitly terminates.
+- No unlimited retry loops and no silent black screen.
+
+Deferred to V1.5 / M6:
+
+- Full decoder profile/level capability library.
+- Dynamic bitrate/frame-rate adaptation and the `QUALITY` message.
 
 Acceptance:
 
-The system selects a supported codec without requiring the user to manually edit configuration files.
+The system selects a supported codec without requiring the user to manually edit configuration files, and falls back or reports a clear error on codec failure.
 
 ## M3 Milestone Acceptance
 
@@ -665,63 +707,53 @@ The user must verify this on the actual Android tablet.
 
 ## M4-001: Touch Protocol
 
-Define:
+M0-003 decision: keep the current simplified normalized-coordinate model (Host-side gesture recognition). V1 `TOUCH` (`0x03`, payload exactly 7 bytes):
 
-- Pointer ID.
-- Action type.
-- X coordinate.
-- Y coordinate.
-- Timestamp.
-- Display dimensions.
-- Pointer count.
+- `action` (u8: 0 = down, 1 = move, 2 = up, 3 = cancel)
+- `pointerId` (u8: 0...31)
+- `pointerCount` (u8: 1...10; currently the number of pointers still down)
+- `x`, `y` (u16 each, normalized 0...65535)
+- No timestamp or display-dimensions fields in V1. Timestamp may be considered later only if a concrete latency-statistics requirement justifies a compatible revision.
+- Multi-finger events send the midpoint of the fingers still down (used for two-finger scroll).
+- Use bounded event processing; moves are rate-limited (currently at most one per 8 ms on Android).
 
-Implement:
+Implement: encode/decode DOWN/MOVE/UP/CANCEL; strict validation of action/pointer fields/order per `docs/PROTOCOL.md`.
 
-- DOWN
-- MOVE
-- UP
-- CANCEL
+## M4-002: Android Touch Capture (formerly TouchHandler)
 
-Use bounded event processing.
-
-## M4-002: Android TouchHandler
+M0-003 decision: gesture recognition is on the macOS Host, not on Android. The Android client only captures and transmits raw normalized touch events.
 
 Tasks:
 
-1. Capture MotionEvent.
-2. Map pointer coordinates.
-3. Detect single tap.
-4. Detect double tap.
-5. Detect long press.
-6. Detect drag.
-7. Detect two-finger scrolling.
-8. Serialize touch events.
-9. Transmit events to Mac.
+1. Capture MotionEvent on the full-screen view.
+2. Map pointer coordinates to normalized 0...65535 (midpoint of fingers still down).
+3. Rate-limit MOVE events (8 ms).
+4. Serialize TOUCH messages (action/pointerId/pointerCount/x/y).
+5. Transmit events to the Mac via the connection writer.
+6. Do not implement tap/double-tap/long-press/drag/scroll recognition on Android; it belongs to the Host InputInjector.
 
 Acceptance:
 
-Touch events arrive with correct coordinates and ordering.
+Touch events arrive at the Host with correct normalized coordinates, pointer counts, and ordering; the Host recognizes gestures.
 
-## M4-003: Mac InputManager
+## M4-003: Mac InputManager / InputInjector
 
 Tasks:
 
-1. Parse TOUCH.
-2. Validate coordinates.
-3. Map physical coordinates to logical display coordinates.
-4. Generate mouse movement.
-5. Generate mouse click.
-6. Generate right-click.
-7. Generate drag.
-8. Generate scrolling.
-9. Handle cancelled gestures.
+1. Parse TOUCH and strictly validate action/pointerId/pointerCount.
+2. Map normalized coordinates from the current video/display geometry to logical display coordinates (accounting for HiDPI, rotation, letterboxing, and multi-monitor arrangement).
+3. Recognize gestures on the Host: single click, double click, long press → right-click, drag, two-finger scroll.
+4. Generate mouse movement, click, right-click, drag, and scroll via CGEvent.
+5. Handle cancelled gestures and release state.
+6. Briefly mute touch injection after display layout changes (existing behavior) to avoid palm/accidental input.
 
 Acceptance:
 
 - Clicking works.
 - Dragging works.
 - Scrolling works.
-- Coordinate mapping remains correct under HiDPI.
+- Coordinate mapping remains correct under HiDPI/rotation.
+- No touch injection occurs before authentication/session readiness.
 
 ## M4-004: Display Rotation and Resolution
 
@@ -742,20 +774,35 @@ The display recovers after orientation changes without restarting the applicatio
 
 ## M4-005: Connection Recovery
 
+V1 requirements (M0-003 decision; implementation tracked by M5-008/M5-009):
+
+- Failures must be detected, stop the old stream, clean up resources, and notify the GUI/Android client; the GUI must never show "streaming" while the screen is actually black.
+- ScreenCaptureKit `didStopWithError` and CGVirtualDisplay termination must propagate to the Session.
+- VideoToolbox encoder failure must have explicit handling (HEVC→H.264 fallback, bounded rebuild once, then clear error).
+- Android MediaCodec configure/runtime failure must be fed back to the Host (`ERROR`).
+- USB disconnect/reconnect must have explicit state; keep the existing 10-second virtual-display grace, 1-second Android reconnect, and `ensureOnline` unless testing shows a real problem.
+- Recoverable transient failures may retry once (bounded); repeated failures stop retrying and display a clear error.
+- Use a connection generation (or equivalent) so stale callbacks cannot affect a newer connection.
+- Control-message queues must be bounded and handle slow clients/blocking writes.
+- **macOS sleep/wake:** do not design complex automatic recovery in advance; first run a real test as listed below, then decide whether automatic recovery or only a clear error/restart prompt is required.
+
 Test:
 
 - USB cable removal.
 - USB reconnection.
 - Android app restart.
 - Mac host restart.
-- Mac sleep and wake.
+- Mac sleep and wake (test first, then decide policy).
 - Encoder failure.
 - Decoder failure.
 - Virtual display failure.
+- ScreenCaptureKit stop/error.
+- Slow/stalled writer client (bounded control queue, cleanup not blocked).
+- Authentication failure/timeout/disconnect/reconnect with fresh token (after M5-007).
 
 Acceptance:
 
-The system releases invalid resources and recovers where possible.
+The system releases invalid resources, reports a clear state, and recovers where possible (at most one bounded retry for transient failures); no silent black screen and no infinite retry loop.
 
 ## M4 Milestone Acceptance
 
@@ -769,32 +816,35 @@ The Android device is a usable interactive extended display.
 **Estimated effort:** 1–2 weeks  
 **Output:** Daily-use wired display application
 
-## M5-001: macOS Menu Bar UI
+## M5-001: macOS Control Center Window UI
 
-Implement:
+M0-003 decision: the V1 macOS product form is the current independent SwiftUI window control center, not a pure menu-bar application. The earlier "avoid a large configuration interface" requirement is withdrawn.
 
-- Connection status.
-- Device name.
-- Connect / Disconnect.
-- Resolution selection.
-- FPS display.
-- Codec selection.
-- Bitrate settings.
-- Display settings shortcut.
-- Diagnostics.
+Implement / retain:
 
-Keep the UI simple.
+- Connection and stream status (must reflect actual stream health/failure, not only whether the Host process is alive).
+- Device selection and device information.
+- Start / stop and exit cleanup (Host, APK install, `adb reverse`, Android Activity).
+- Extension / mirror mode switching (works while streaming).
+- Display arrangement canvas with snapping, forced edge adjacency, and per-device persistence.
+- Display resolution / frame rate display, codec selection, automatic/manual bitrate, HiDPI, scale settings.
+- Permission assistant for the nested `JAndMac Host` and Display settings shortcut.
+- Run log / diagnostics panel and Host log file location.
+
+A menu-bar quick entry may be added later as an optional enhancement; it is not required for V1.
 
 ## M5-002: Android Client UI
 
+M0-003 decision: V1 adds a minimal, non-blocking connection status display. Do not build a complex settings interface or full diagnostics center.
+
 Implement:
 
-- Connection status.
-- Waiting screen.
-- Full-screen rendering.
-- Reconnection state.
-- Error messages.
-- Optional diagnostics overlay.
+- Full-screen SurfaceView rendering with independent cursor overlay (retain).
+- Minimal connection state display: **Waiting, Connecting, Connected, Reconnecting, Error**.
+- Status/error information visible when the stream is not healthy (no unexplained black screen).
+- Keep normal full-screen display unobstructed during healthy streaming.
+- Optional diagnostics overlay (resolution, FPS, codec, bitrate, frame drops, latency) is deferred, not required for V1.
+- Background/Surface-loss policy: pause or disconnect and show state; on resume reconfigure the decoder and request a keyframe.
 
 ## M5-003: Permissions and Application Identity
 
@@ -825,7 +875,11 @@ Android:
 - Provide USB debugging setup.
 - Provide troubleshooting instructions.
 
+V1 packaging scope (M0-003 decision): macOS 26.x Apple Silicon baseline only; a universal binary and notarized/public distribution are not required for V1.
+
 ## M5-005: Stability Testing
+
+V1 baseline environment: macOS 26.x Apple Silicon (verified: macOS 26.7.3 / Apple M1 Pro) + Android 16 on OnePlus Pad 2 Pro (OPD2413). Validation of any other platform requires a separate documented test record before it is added to the support matrix.
 
 Run:
 
@@ -836,11 +890,12 @@ Run:
 Record:
 
 - FPS.
-- Latency.
+- Latency (end-to-end, not ping RTT).
 - CPU.
 - Memory.
 - Frame drops.
 - Connection failures.
+- Test date, macOS build/version, Android version, device model, and firmware/build identifier.
 
 ## M5-006: Documentation
 
@@ -853,21 +908,99 @@ Complete:
 - docs/PERFORMANCE.md
 - CHANGELOG.md
 
+Baseline status: README, BUILDING and the protocol/architecture/ADR/test-vector documents are maintained; INSTALLATION/TROUBLESHOOTING/PERFORMANCE and CHANGELOG remain to be completed before V1 release.
+
+## M5-007: Protocol v3 Hardening and USB Session Authentication
+
+Priority: High — recommended next implementation task (requires separate user authorization; do not start automatically).
+
+Scope:
+
+- Implement per-session random token + `AUTH` (`docs/PROTOCOL.md` §5.2) with secure token bootstrap (GUI→Host via inherited pipe/restricted IPC; GUI→Android via app-private channel such as app-specific external files; never argv/logs; see `docs/ARCHITECTURE.md` §6.3).
+- Enforce authentication before any display/capture/encoding/input side effect; 5-second timeout; 3-failure limit; constant-time compare; token invalidation on disconnect/Host stop/session end; fresh token on reconnect.
+- Implement `ERROR` message (codes per `docs/PROTOCOL.md` §5.11) and Android feedback path hooks needed by M5-009.
+- Implement strict validation per `docs/PROTOCOL.md` §7 (length, type, range, trailing bytes, order/state matrix) on both ends.
+- Fix Android `CONFIG` layout handling: parse according to negotiated/layout rule, never local `VERSION` constant alone; reject unsupported versions/layouts explicitly; validate Host-side v1/v2 best-effort compatibility with test vectors or limit claims.
+- Add automated protocol tests for vectors in `docs/PROTOCOL-TEST-VECTORS.md` (including malformed input and ordering).
+- Update `docs/PROTOCOL.md` / `docs/BUILDING.md` status markers after implementation.
+
+Acceptance:
+
+- Unauthenticated connection cannot create/modify a virtual display, start capture/encoding, or inject input.
+- Valid token authenticates and normal v3 session works; wrong/expired/reused token is rejected and cleaned up; token never appears in logs/argv.
+- All protocol test vectors pass on Swift and Kotlin sides; invalid messages rejected with specified behavior.
+- No plaintext token in logs (verified by inspection/test).
+
+## M5-008: Session State Machine, Failure Recovery and Bounded Queues
+
+Priority: High (after M5-007).
+
+Scope:
+
+- Add explicit session state/supervision in Host; propagate ScreenCaptureKit `didStopWithError`, CGVirtualDisplay `terminationHandler`, encoder failures, socket/auth events into the Session queue; reflect stream health in GUI.
+- Connection/stream generation IDs so stale callbacks cannot stop/clean up a new connection.
+- Bounded retry (at most once) for transient capture/display/encoder failures; persistent failures → stop retry, send `ERROR`/`BYE` where possible, GUI error state.
+- Bounded/merged control-message queue (CURSOR/PONG coalescing; priority for ERROR/BYE/CONFIG; slow/stalled client cannot block cleanup indefinitely).
+- Preserve existing USB disconnect grace (10 s), Android 1 s reconnect, `ensureOnline`; coordinate reconnect with fresh token delivery.
+- Android lifecycle: handle surface loss/background (pause or disconnect + state), reconfigure/request keyframe on resume; implement minimal connection status UI (Waiting/Connecting/Connected/Reconnecting/Error).
+- macOS sleep/wake: run M4-005 real-device test; based on results implement minimal recovery or explicit error/restart prompt.
+
+Acceptance:
+
+- No silent black screen while GUI shows healthy streaming for any tested failure (SCK stop, display termination, encoder failure, decoder failure, USB disconnect, sleep/wake).
+- Repeated failure does not cause an infinite retry loop; one bounded retry maximum.
+- Slow-client test shows bounded memory and prompt cleanup.
+- Android shows accurate minimal connection state for all transitions.
+- Sleep/wake behavior is decided based on recorded test evidence.
+
+## M5-009: Codec Fallback, Failure Feedback and Capability Checks
+
+Priority: High (after M5-007; can overlap with M5-008 after protocol/AUTH base exists).
+
+Scope:
+
+- Host encoder: HEVC creation failure → try H.264; HEVC runtime failure → one bounded rebuild/H.264 attempt; if still failing → `ERROR(ENCODER_*)` + `BYE` and GUI error; stop retrying.
+- Android decoder: `configure()` failure (low-latency and standard both fail) → `ERROR(DECODER_CONFIGURE_FAILED)`; runtime error rebuild once, then `ERROR(DECODER_RUNTIME_FAILED)`.
+- Host on decoder feedback: if current codec HEVC and device supports H.264 → rebuild stream with H.264 and send new `CONFIG`; else terminate with explicit error and notify GUI.
+- Basic target-resolution/encoding capability check before streaming (no full profile/level library in V1).
+- Keep existing automatic bitrate, 2 s GOP, FrameGate, Android vsync latest-frame rendering.
+- Deferred: full profile/level capability library, dynamic bitrate/frame-rate adaptation, `QUALITY` message (V1.5/M6).
+
+Acceptance:
+
+- HEVC init/runtime failure results in working H.264 stream where supported or a clear error; no infinite retry.
+- Decoder configure/runtime failure reaches Host and triggers H.264 fallback or explicit termination with user-visible error.
+- No silent black screen; protocol/test evidence recorded.
+
+## M5-010: V1 Baseline Platform Acceptance and Release Documentation
+
+Priority: High (final V1 gate).
+
+Scope:
+
+- Execute and record end-to-end acceptance on the V1 baseline: macOS 26.x Apple Silicon + Android 16 on OnePlus Pad 2 Pro (OPD2413).
+- Re-test core flows: device connect/authorization, extension/mirror/arrangement, touch injection, rotation/RESIZE, USB disconnect/reconnect, Host crash cleanup, auth failure/expiry, decoder feedback/H.264 fallback, sleep/wake behavior.
+- Run 1 / 4 / 8-hour stability sessions and record FPS, end-to-end latency, CPU, memory, drops, failures with timestamps/environment.
+- Complete `docs/INSTALLATION.md`, `docs/TROUBLESHOOTING.md`, `docs/PERFORMANCE.md`, `CHANGELOG.md`; update README/BUILDING with verified results and current device records; keep historical records dated with environment.
+- Confirm documentation/ADR consistency; update platform support matrix only from recorded evidence.
+
+Acceptance:
+
+- All V1.0 acceptance criteria below are verified with recorded evidence on the stated baseline; unverified platforms are explicitly listed as not formally committed.
+
 ## V1.0 Acceptance
 
-All must be satisfied:
+All must be satisfied (with recorded evidence; the V1 platform baseline is macOS 26.x Apple Silicon + Android 16 on OnePlus Pad 2 Pro / OPD2413):
 
 - Real macOS virtual display.
-- USB connection.
-- HEVC/H.264 capability negotiation.
-- Android hardware decoding.
-- Stable rendering.
-- Touch mouse simulation.
-- Resolution adaptation.
-- Disconnect recovery.
-- Packaging.
-- Installation documentation.
-- Physical-device acceptance.
+- USB connection (ADB Reverse + TCP loopback).
+- Per-session USB token authentication (`AUTH`) before any side effect; strict protocol validation with test vectors; minimal `ERROR` feedback.
+- HEVC preferred with H.264 fallback (encoder creation/runtime and decoder feedback paths); Android hardware decoding.
+- Stable rendering (latest-frame vsync retained), touch mouse simulation (Host-side gesture recognition), resolution adaptation.
+- Failure detection, cleanup, bounded retry once, visible GUI/Android error state; disconnect recovery; sleep/wake behavior decided from M4-005 testing.
+- Android minimal connection state UI (Waiting/Connecting/Connected/Reconnecting/Error).
+- Packaging and installation/troubleshooting/performance documentation; physical-device acceptance on the V1 baseline.
+- Wi-Fi, `QUALITY`, `STYLUS`, generic Transport abstraction, and unvalidated platforms are explicitly out of scope for V1.0.
 
 ---
 
@@ -1060,27 +1193,14 @@ Stop and wait for user approval.
 
 ---
 
-# 13. First Execution Task
+# 13. Next Execution Task
 
-The first task for OpenCode is:
+Historical first task (M0-001: Repository Inspection and MacExtend Source Analysis) is complete; M0-002 is waived; M0-003 is complete; M0-004 documentation synchronization is awaiting project-owner review.
 
-**M0-001: Repository Inspection and MacExtend Source Analysis**
+After M0-004 is accepted, the recommended next execution task is:
 
-Do not immediately start implementing the application.
+**M5-007: Protocol v3 Hardening and USB Session Authentication**
 
-The first execution must:
+Do not start it automatically. Wait for explicit user authorization.
 
-1. Inspect the current JAndMac repository.
-2. Read AGENTS.md.
-3. Read SPEC.md.
-4. Read DEVELOPMENT_PLAN.md.
-5. Inspect the MacExtend source.
-6. Produce a technical architecture report.
-7. Identify reusable components.
-8. Identify undocumented API dependencies.
-9. Identify risks and unresolved questions.
-10. Recommend the next task.
-
-Do not start M0-002 or M1 automatically.
-
-Wait for user approval.
+Before starting, read `AGENTS.md`, `SPEC.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL-TEST-VECTORS.md`, and the M5-007 scope above; inspect the current `Protocol.swift`, `Server.swift`, `Session.swift`, `Protocol.kt`, `Connection.kt`, and the GUI launch/token bootstrap paths. Confirm the token bootstrap mechanism and verification plan on the target device before implementation.

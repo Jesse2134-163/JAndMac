@@ -12,16 +12,20 @@
 - **一键启动 / 停止**：自动完成 Host → 安装 APK → `adb reverse` → 启动 Activity；退出应用时同步清理手机 Activity、反向端口和虚拟显示器。
 - **权限助手**：检查的是真正需要 TCC 权限的嵌套 `JAndMac Host`，一键触发系统授权请求并打开对应系统设置面板。
 - **新的投屏链路**：
-  - 协议 v2；手机端声明 `cursor overlay` 后，Host 不再把鼠标烧进视频，改为通过 `CURSOR` 消息发送归一化坐标，由手机端 `CursorView` 在独立小子窗口（`PopupWindow`）中本地绘制，不受 SurfaceView 透明区域影响；箭头轮廓取自 macOS 系统 `NSCursor.arrow` 的描迹，与 Mac 端样式一致。
+  - 协议以 **v3** 为 V1 正式基线（5 字节消息头：`Type u8 + Length u32 大端 + Payload`）；手机端声明 `cursor overlay` 后，Host 不再把鼠标烧进视频，改为通过 `CURSOR` 消息发送归一化坐标，由手机端 `CursorView` 在独立小子窗口（`PopupWindow`）中本地绘制，不受 SurfaceView 透明区域影响；箭头轮廓取自 macOS 系统 `NSCursor.arrow` 的描迹，与 Mac 端样式一致。
   - Host 端 **latest-frame-wins**：单帧在途（捕获 → 编码 → socket 写入完成），期间新捕获帧只覆盖一个 pending 槽位，不再排队旧帧。
   - 手机端 **vsync 渲染**：解码输出经 `Choreographer` 在下一个 vsync 上屏，未上屏的旧输出 buffer 直接丢弃；视频帧不再堆积在 SurfaceFlinger。
   - 默认 60 fps、自动码率（`0.18 × w × h × fps`，限制 12–80 Mbps）、2 秒 GOP、低延迟编码器优先；CONFIG 携带 fps，手机端用 `Surface.setFrameRate` 通知系统。
-  - 兼容 v1 客户端（Host 仍会把光标合成进视频，满足旧行为）。
+  - V1 正式支持 Host v3 ↔ Android v3。Host 对 v1/v2 客户端仅保留经测试验证的 best-effort 兼容路径（未声明光标能力时仍将光标合成进视频）；不承诺 Android v3 兼容历史旧 Host。兼容边界见 `docs/PROTOCOL.md`。
+  - 注意：M0-003 决策要求的 V1 USB 会话认证（`AUTH`）、最小错误反馈（`ERROR`）、严格协议校验、解码失败反馈与 HEVC→H.264 回退目前是**待实现目标**（计划 M5-007～M5-009），不是当前已具备能力。
 
 ## 环境要求
 
-- macOS 14 或更高（开发机：macOS 26.7.3 / Apple M1 Pro）
-- Android 12+ 手机，开启开发者选项与 USB 调试
+**V1 正式验收/支持基线（2026-12-30 M0-003 决策）：** macOS 26.x Apple Silicon + Android 16（OnePlus Pad 2 Pro / OPD2413）。其他环境可以尝试构建和运行，但在完成实测前不承诺正式兼容；详见 `SPEC.md` §2 与 `docs/M0-003-TECHNICAL-REVIEW.md`。
+
+- macOS 26.x Apple Silicon（开发机：macOS 26.7.3 / Apple M1 Pro）。源码构建目标仍为 macOS 14，但不代表对 macOS 14/15 或 Intel Mac 的 V1 支持承诺。
+- Android 16 + OnePlus Pad 2 Pro（OPD2413）为 V1 验证设备；构建的 `minSdk` 为 31（Android 12+），Android 12–15 与其他设备暂未验证。
+- 开启开发者选项与 USB 调试
 - Xcode / Swift 6 工具链（SwiftPM，macOS 14 SDK）
 - JDK 17（Temurin 或 Android Studio JBR）
 - Android SDK：`platform-tools`、`platforms;android-35`、`build-tools;35.0.0`
@@ -74,7 +78,13 @@ cd /Users/xqiu012/Work/Dev/mac/JAndMac
 JAndMac/
 ├── assets/                 应用图标（母版 icon.png + 派生的 AppIcon.icns）
 ├── client-android/         Android 客户端（dev.jandmac）
-├── docs/BUILDING.md        构建、协议与排错细节
+├── docs/
+│   ├── BUILDING.md         构建、协议摘要与排错细节
+│   ├── PROTOCOL.md         V1 线协议规范（详细真源）
+│   ├── ARCHITECTURE.md     V1 架构说明与目标约束
+│   ├── PROTOCOL-TEST-VECTORS.md  协议测试向量
+│   ├── M0-003-TECHNICAL-REVIEW.md  技术评审报告
+│   └── adr/                架构决策记录（ADR-0001 为 V1 技术基线）
 ├── gui-mac/                SwiftUI 控制中心（dev.jandmac.gui）
 │   └── build/JAndMac.app   最终应用（构建产物）
 ├── host-mac/               Mac Host（dev.jandmac.host，可执行文件 jandmac）
@@ -105,34 +115,42 @@ source scripts/env.sh                 # 补齐 JAVA_HOME / ANDROID_HOME / PATH
 
 消息格式：`[u8 type][u32 length][payload]`，大端。
 
+完整线协议、严格校验规则与 V1 目标项见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)；测试向量见 [`docs/PROTOCOL-TEST-VECTORS.md`](docs/PROTOCOL-TEST-VECTORS.md)。
+
 | 方向 | 类型 | 载荷 | 说明 |
 | --- | --- | --- | --- |
-| 手机 → Mac | `HELLO 0x01` | `u16 version=3, u16 w, u16 h, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities` | `capabilities bit0 = cursor overlay`；v1 载荷为 10 字节，v2/v3 为 11 字节；Host 接受 1/2/3 |
-| 手机 → Mac | `RESIZE 0x02`、`TOUCH 0x03`、`KEYFRAME_REQUEST 0x04`、`PING 0x05` | 不变 | |
-| Mac → 手机 | `CONFIG 0x81` | `u8 codec, u16 w, u16 h, u8 fps, u16 displayWpt, u16 displayHpt, Annex-B 参数集` | v2 无两个 pt 字段，v1 无 fps 字节；pt 尺寸用于手机端光标按桌面比例渲染 |
-| Mac → 手机 | `FRAME 0x82` | `u8 key, u64 ptsMicros, Annex-B access unit` | 不变 |
-| Mac → 手机 | `CURSOR 0x87` | `u8 visible, u8 shape, u16 x, u16 y` | x/y 为视频矩形内 0..65535 归一化坐标；shape 0 = 深色箭头（浅色内容），1 = 浅色箭头（深色内容），按指针处画面亮度自动切换 |
+| 手机 → Mac | `HELLO 0x01` | `u16 version=3, u16 w, u16 h, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities` | `capabilities bit0 = cursor overlay`；v3 载荷固定 11 字节；v1/v2 仅 Host 侧 best-effort（v1 为 10 字节、v2 为 11 字节） |
+| 手机 → Mac | `AUTH 0x06` | `u8 method=1, u16 tokenLength=32, token[32]` | **V1 目标，尚未实现**；每会话随机 Token 认证，认证成功前无任何显示/采集/输入副作用 |
+| 手机 → Mac | `RESIZE 0x02`、`TOUCH 0x03`、`KEYFRAME_REQUEST 0x04`、`PING 0x05` | 见 `docs/PROTOCOL.md` | 已实现；V1 目标为严格字段/顺序校验 |
+| 手机 → Mac | `ERROR 0x07` | `u16 code, u16 messageLength, UTF-8 message` | **V1 目标，尚未实现**；解码失败等反馈 |
+| Mac → 手机 | `CONFIG 0x81` | `u8 codec, u16 w, u16 h, u8 fps, u16 displayWpt, u16 displayHpt, Annex-B 参数集` | v3 布局（V1 正式基线）；pt 尺寸用于手机端光标按桌面比例渲染；Android v3 必须按协商布局解析 CONFIG，不承诺兼容旧 Host |
+| Mac → 手机 | `FRAME 0x82` | `u8 key, u64 ptsMicros, Annex-B access unit` | 最小模型；codec 由当前 CONFIG 决定，无逐帧 codec/sequence |
+| Mac → 手机 | `PONG 0x85`、`BYE 0x86`、`CURSOR 0x87` | 见 `docs/PROTOCOL.md` | `CURSOR` 为 x/y 视频矩形内 0..65535 归一化坐标；shape 0 = 深色箭头，1 = 浅色箭头 |
+| Mac → 手机 | `ERROR 0x83` | `u16 code, u16 messageLength, UTF-8 message` | **V1 目标，尚未实现**；认证/协议/编码/采集/显示器错误反馈 |
 
-只有 `HELLO.version >= 2` 且 `capabilities & 1 != 0` 时 Host 才关闭视频光标并发送 `CURSOR`；否则仍走 v1 行为（光标合成进视频）。光标位图提取自系统 `NSCursor.arrow`，安卓端按 CONFIG 的 pt 尺寸渲染，1:1 全屏时与 Mac 逐像素同大；详见 `docs/BUILDING.md` §5.2。
+只有 `HELLO.version >= 2` 且 `capabilities & 1 != 0` 时 Host 才关闭视频光标并发送 `CURSOR`；否则仍走旧行为（光标合成进视频）。V1 正式基线为 v3；v1/v2 仅作为 Host 侧 best-effort 路径，需经测试向量验证后才可声称支持。`STYLUS` 延后 V2/M7，`QUALITY` 延后 V1.5/M6。光标位图提取自系统 `NSCursor.arrow`，安卓端按 CONFIG 的 pt 尺寸渲染，1:1 全屏时与 Mac 逐像素同大；详见 `docs/BUILDING.md` §5.2。
 
 ## 验证状态与已知限制
 
-已在本机验证：
+**历史验证记录（2026-12-29，环境：macOS 26.7.3 / Apple M1 Pro；设备：OPPO OPD2413，Android 15，3392×2400）：**
 
 - Host、Android APK、GUI 与最终 `JAndMac.app` 全部构建通过；`codesign --verify --deep --strict` 通过（`JAndMac Local`）。
 - `jandmac selftest --synthetic`：HEVC 与 H.264 合成画面编码回环通过。
-- `jandmac doctor`：硬件 HEVC / H.264 编码器与 `CGVirtualDisplay` 可用；当前终端环境下 Screen Recording 与 Accessibility 均报告 OK（从 GUI 启动时仍以系统设置里 `JAndMac Host` 的开关为准）。
+- `jandmac doctor`：硬件 HEVC / H.264 编码器与 `CGVirtualDisplay` 可用；当时终端环境下 Screen Recording 与 Accessibility 均报告 OK（从 GUI 启动时仍以系统设置里 `JAndMac Host` 的开关为准）。
 - GUI 可启动并保持运行，也能通过系统退出通知（`osascript ... quit`）正常退出；退出后无 `JAndMacGUI` / `jandmac` 残留。当前环境无法截屏，界面视觉细节未做人工截图检查。
-- 真机（OPPO OPD2413，Android 15，3392×2400）已验证：光标子窗口在预设位置像素级对齐可见、触摸穿透注入正常、虚拟屏一次创建（无 set-mode 循环）、启动/停止清理干净。
+- 真机（上述 OPPO OPD2413 / Android 15 / 3392×2400）已验证：光标子窗口在预设位置像素级对齐可见、触摸穿透注入正常、虚拟屏一次创建（无 set-mode 循环）、启动/停止清理干净。
 
-尚未验证（当前没有连接真机的场景之外）：
+**当前设备探测记录（2026-12-30，M0-001 差距报告记录）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi。该记录与上面的 2026-12-29 验证记录不是同一次测试环境，不能合并为同一个验证结论；目前尚未据此重新完成全链路验收。
 
-- 鼠标拖影的长时间人工观察、旋转/折叠等 RESIZE 场景、扩展 / 镜像切换与多显示器重排。按 `docs/BUILDING.md` 中的真机验证清单继续确认。
-- 多台物理显示器时只维护“手机相对主屏”的位置；位于主屏左侧/上方的其他物理显示器未纳入相对坐标模型。
+**尚未验证 / 待重测：**
+
+- 鼠标拖影的长时间人工观察、旋转/折叠等 RESIZE 场景、扩展 / 镜像切换与多显示器重排。
+- 当前 V1 目标项：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量、HEVC→H.264 创建/运行时回退、Android 解码失败反馈、会话状态机/异常恢复、Android 最小状态 UI。详见 `docs/ARCHITECTURE.md` §11 与 `DEVELOPMENT_PLAN.md` M5-007～M5-010。
+- 按 `docs/BUILDING.md` 中的真机验证清单与 V1 平台基线继续确认。
 
 其他限制：
 
-- 仅 USB（`adb reverse`）；未实现 Wi-Fi 模式。
+- V1 仅 USB（`adb reverse`）；Wi-Fi 模式归 V1.5/M6，尚未实现。V1 不引入通用 `Transport` 抽象。
 - 本机构建使用自签名证书，未公证、未上架；首次运行可能需要在“隐私与安全性”中允许打开。
 - 虚拟显示器依赖 macOS 私有 `CGVirtualDisplay` API，系统升级可能改变行为。
 - 多设备同时连接时控制中心一次只投屏所选的一台，但会自动检测设备列表。

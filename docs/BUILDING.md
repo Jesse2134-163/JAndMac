@@ -122,23 +122,31 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 
 ## 5. 协议与投屏链路
 
-### 5.1 协议 v2 / v3
+> 权威线协议规范为 [`docs/PROTOCOL.md`](PROTOCOL.md)，协议测试向量为 [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)，架构说明为 [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)。本节为构建/排错用的摘要；若与 PROTOCOL.md 冲突，以 PROTOCOL.md 为准。
 
-帧格式：`[u8 type][u32 length][payload]`，大端；最大消息 16 MiB。
+### 5.1 协议 v3（V1 线协议基线）
 
-- `HELLO 0x01`（手机 → Mac）：`u16 version, u16 width, u16 height, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities`（v2/v3 为 11 字节；v1 为 10 字节）。
+帧格式：`[u8 type][u32 length 大端][payload]`（5 字节消息头），最大消息 16 MiB。该 5 字节头是 V1 正式线协议；早期 SPEC 提议的 18 字节头（Magic/Version/Flags/Sequence）**不采用**，V1 不提供逐帧 sequence/codec 字段。
+
+- `HELLO 0x01`（手机 → Mac）：`u16 version, u16 width, u16 height, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities`（v3 精确 11 字节）。
   - `capabilities bit0`：手机支持独立光标覆盖层。
-  - Host 接受 `version ∈ {1, 2, 3}`；其它版本回 `BYE` 并断开。
-- `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`；v2 无两个 pt 字段；v1 无 fps 字节。Android 客户端为 v3；Host 按手机上报的 version 选择布局，双向向后兼容。
+  - V1 正式支持 Host v3 ↔ Android v3。Host 对 v1（10 字节载荷）/ v2（11 字节载荷）客户端仅保留**经测试验证的 best-effort** 兼容路径；Host 当前接受 `version ∈ {1, 2, 3}`，其它版本应明确拒绝报错。未通过测试向量的旧客户端兼容不得对外承诺。
+  - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；当前 `35ae202` 仅按本地 `Protocol.VERSION=3` 判断布局，是已知待修复缺陷（计划 M5-007）。
+- `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`；v2 无两个 pt 字段；v1 无 fps 字节。当前 Android 客户端为 v3，Host 按手机上报的 version 选择布局——这只是 Host 侧对旧客户端的 best-effort 路径，**不是双向向后兼容承诺**。
   - `displayWpt/displayHpt` 是虚拟显示器的点尺寸（`CGDisplayBounds`），手机据此把光标按与桌面相同的比例渲染（1:1 视频时箭头 = 28×40 pt × 屏幕像素密度）。
-- `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。
-- `CURSOR 0x87`（Mac → 手机，仅 v2+ 且客户端能力位开启）：`u8 visible, u8 shape, u16 x, u16 y`。坐标按虚拟显示器边界归一化为 `0..65535`；`shape=0` 深色箭头（浅色内容用），`shape=1` 浅色箭头（深色内容用）。
+- `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。最小模型；codec 由当前生效的 `CONFIG` 决定，无通用 ACK；但 Android 解码器 `configure()` 失败必须通过 `ERROR` 反馈 Host（V1 目标）。
+- `CURSOR 0x87`（Mac → 手机，仅 `HELLO.version >= 2` 且客户端 `capabilities bit0` 开启）：`u8 visible, u8 shape, u16 x, u16 y`。坐标按虚拟显示器边界归一化为 `0..65535`；`shape=0` 深色箭头（浅色内容用），`shape=1` 浅色箭头（深色内容用）。
+- **V1 目标（尚未实现，计划 M5-007～M5-009）**：
+  - `AUTH 0x06`（手机 → Mac）：每会话随机 32 字节 Token 认证；认证成功前禁止创建/修改虚拟显示器、启动采集/编码或接受输入；5 s 超时、失败次数上限、断开/停止即失效、Token 不写入日志/普通命令行参数。安全下发流程见 `docs/ARCHITECTURE.md` §6.3。
+  - `ERROR`（手机 → Mac `0x07` / Mac → 手机 `0x83`）：最小错误反馈，错误码见 `docs/PROTOCOL.md` §5.11；解码 configure/运行失败、编码/采集/显示器失败等必须反馈，禁止静默黑屏。
+  - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。当前 `35ae202` 仅做全局 16 MiB 与少量最小长度检查。
+- `STYLUS` 延后 V2/M7；`QUALITY` 延后 V1.5/M6，V1 不分配其类型值。
 
 ### 5.2 光标为什么不拖影
 
 旧链路中光标是屏幕捕获的一部分，经过编码、网络、解码、显示队列；光标快速移动时，旧帧中的光标位置依次出现，形成拖影。
 
-新链路（v2+ + 手机能力位）：
+新链路（v3 基线，或 `HELLO.version >= 2` + 手机能力位）：
 
 1. Host 捕获时 `showsCursor=false`，视频里没有鼠标指针。
 2. `CursorTracker` 在独立 `jandmac.cursor` 队列上用 8 ms 定时器轮询 `CGEvent(source: nil)?.location`，按虚拟屏 bounds 归一化；仅在坐标或可见性变化时通过控制通道发送 `CURSOR`。
@@ -149,7 +157,7 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 
 **位图与样式（v3）**：安卓端不再自绘箭头，`CursorView` 渲染从系统 `NSCursor.arrow` 位图提取的 PNG（`drawable-nodpi/cursor_arrow_dark.png` 系统原版；`cursor_arrow_light.png` 为 premultiplied 反相 `p' = a - p`，用于深色背景），自带 macOS 的白色描边与柔和阴影；hotspot (5,5) pt 以 `5/28`、`5/40` 比例 inset，任何缩放下尖端都对准指针位置。深浅自适应：Host `Capturer.luminance(nx:ny:)` 从 NV12 Y 平面读指针右下方补丁的平均亮度（video-range 16…235），`CursorTracker` 每 8 次轮询（约 16 Hz）采样一次，带滞回切换——亮度 <0.42 切浅色箭头（shape 1），>0.58 切回深色箭头（shape 0）。尺寸：CONFIG v3 下发虚拟屏 pt 尺寸，手机按 `videoWidth / displayWidthPt` 缩放视图，1:1 全屏时箭头与 Mac 逐像素同大；未知 pt 时回退固定 14×21 dp。
 
-v1 客户端或未声明能力位的客户端：Host 使用 `showsCursor=true`，不发送 `CURSOR`；`CONFIG` 不写 fps 字节。保持向后兼容。
+v1 客户端或未声明能力位的客户端：Host 使用 `showsCursor=true`，不发送 `CURSOR`；Host 的旧布局构造路径会按版本不写 fps 字节（v1）。该路径仅是 Host 侧 best-effort 兼容，需经协议测试向量验证后才可声称支持；V1 正式基线为 v3，不承诺 Android v3 兼容旧 Host。
 
 ### 5.3 视频 latest-frame-wins
 
@@ -177,7 +185,7 @@ Host 端 `Session.startStream()` 为每个流创建：
 - `--bitrate 0` 为自动：`0.18 × width × height × fps` bps，clamp 到 12–80 Mbps；`--bitrate N` 手动指定 Mbps（0–200）。
 - 默认 `--hidpi`、`--scale 2.0`。
 - 关键帧间隔 2 秒（`MaxKeyFrameInterval = fps * 2`，`MaxKeyFrameIntervalDuration = 2.0`），码率控制允许 2× 峰值。
-- 自动编码优先 HEVC（手机不支持时回退 H.264）。
+- 自动编码优先 HEVC（手机不支持时回退 H.264）。V1 目标还要求 HEVC 创建/运行时失败时尝试 H.264，失败则明确报错；当前基线尚未实现运行时回退（计划 M5-009）。
 
 ## 6. GUI 结构与行为
 
@@ -231,11 +239,13 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 
 - Host 日志：`~/Library/Logs/JAndMac/host.log`；可在 GUI 日志面板点“日志文件”定位。
 
-## 7. 真机验证清单（需要接入 Android 12+ 设备）
+## 7. 真机验证清单
 
-当前环境没有连接真机，以下项目尚未实测；接入设备后建议按顺序验证：
+以下清单保留为物理设备验收清单。V1 正式验收基线为 macOS 26.x Apple Silicon + Android 16（OnePlus Pad 2 Pro / OPD2413；详见 `SPEC.md` §2）；其他平台/设备需单独测试记录后才能加入支持声明。
 
-> 2026-12-29 更新：已在真机 OPPO OPD2413（Android 15，3392×2400）完成核心验证——光标子窗口在两个预设位置像素级对齐并可见、触摸经 `PopupWindow` 正常穿透注入（`input tap` 后 Mac 指针落在注入点）、虚拟屏一次性创建（不再有 set-mode 循环）、停止/退出清理干净。拖影的长时间人工观察与旋转场景仍建议按清单复核。
+> **历史记录（2026-12-29，OPPO OPD2413，Android 15，3392×2400）：** 已完成核心验证——光标子窗口在两个预设位置像素级对齐并可见、触摸经 `PopupWindow` 正常穿透注入（`input tap` 后 Mac 指针落在注入点）、虚拟屏一次性创建（不再有 set-mode 循环）、停止/退出清理干净。拖影的长时间人工观察、旋转/折叠等场景仍建议按清单复核。该记录的设备为 OPPO / Android 15；与下面当前探测设备（OnePlus / Android 16）不是同一环境，不能混为同一个验证结论。
+>
+> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。另：V1 目标项（AUTH、ERROR、严格校验、解码失败反馈、H.264 运行时回退、状态 UI）尚未实现，验证前需先完成对应任务。
 
 1. **设备连接**：`adb devices` 显示 `device`；GUI 左侧出现机型、Android 版本、分辨率与 DPI。
 2. **首次授权**：点“请求权限”，确认系统设置中 `JAndMac Host` 同时拥有屏幕录制与辅助功能；必要时重开 GUI/重新开始投屏。
@@ -247,11 +257,11 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 8. **旋转**：手机横竖屏旋转，手机会发送 `RESIZE`；Host 调整虚拟屏模式，视频比例与光标坐标应保持正确。
 9. **稳定性**：运行 10 分钟以上，Host 日志 `pipeline` 行不应长期 `encoded 0/s`；不应出现“decoder queue full”持续刷屏；GUI 日志不应反复出现“adb devices 命令超时”（偶发抖动会自动重试并限频记录）。
 10. **停止与退出**：点“停止投屏”以及直接关闭窗口/⌘Q，手机端应退出全屏画面，`adb reverse --list` 为空，虚拟显示器从系统设置消失。
-11. **v1 兼容**：用旧版客户端连接（若需要）应回退 `showsCursor=true` 并能正常显示画面。
-12. **虚拟屏模式切换**：反复开始/停止投屏与旋转，Host 日志中 `set-mode` 应只出现一次并直接 `online`，不应再出现 `did not reach the requested mode within 4 s`。
+11. **旧客户端 best-effort 兼容**：如保留 v1/v2 客户端兼容，需先用 `docs/PROTOCOL-TEST-VECTORS.md` 验证对应路径（v1 未声明光标能力时回退 `showsCursor=true`）；未验证前不对外承诺。Android v3 不应连接历史旧 Host，遇到不支持版本/布局应明确报错并停止解析。
+12. **虚拟屏模式切换**：反复开始/停止投屏与旋转，Host 日志中 `set-mode` 应只出现一次并直接 `online`，不应再出现 `did not reach the requested mode within 10 s`。
 13. **排列画布居中**：把手机缩略图拖到主屏左侧/上方，松手后主屏与手机组合应在画布中整体居中（此前主屏会被钉在画布左缘、手机被挤出可视区）。
 
-> 在真机验证前，不要引用任何关于拖影改善幅度的具体数字；当前可验证的是 Host 合成自测、协议/渲染代码路径与本机构建。
+> 在对应环境的真机验证前，不要引用任何关于拖影改善幅度的具体数字；历史记录只能按其标注的日期与设备环境引用，当前可验证的是 Host 合成自测、协议/渲染代码路径与本机构建。
 
 ## 8. 常见问题
 
@@ -284,7 +294,7 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 
 **日志里没有光标/流水线统计**
 
-- 只有 v2 且手机声明 `capabilityCursorOverlay` 时才启用独立光标与 `CURSOR`；检查 Android 端 `Protocol.VERSION=2`、`CAP_CURSOR_OVERLAY=1` 是否生效。
+- 只有 `HELLO.version >= 2`（V1 基线为 v3）且手机声明 `capabilityCursorOverlay` 时才启用独立光标与 `CURSOR`；检查 Android 端 `Protocol.VERSION=3`、`CAP_CURSOR_OVERLAY=1` 是否生效。若 Android 客户端仍按旧常量或旧 Host 通信，需按 `docs/PROTOCOL.md` §3 的协商规则排查。
 - `pipeline:` 每 5 秒打印一次；如果长时间没有新帧，`captured 0/s` 属于正常待机。
 
 **需要更多信息**

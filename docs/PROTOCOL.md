@@ -1,0 +1,397 @@
+# JAndMac 协议规范（V1 线协议基线）
+
+**状态：** V1 目标规范（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
+**对应代码基线：** Git `main` 提交 `35ae202`（审查时工作区干净）  
+**决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
+**测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)
+
+> **实现状态说明（重要）**
+>
+> 本文件区分两种内容：
+>
+> - **【已实现】**：当前 `35ae202` 源码已经具备的行为，可在 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Connection.kt` 中找到。
+> - **【V1 目标】**：M0-003 已决策、但截至本文件编写时**尚未实现**的 V1 要求（AUTH、ERROR、严格校验、CONFIG 布局协商、解码失败反馈与运行时回退等）。
+>
+> 阅读或实现时不得把【V1 目标】当作现有能力，也不得未经任务授权直接修改源码。协议实现任务完成后，应把对应条目标记为【已实现】。
+
+---
+
+## 1. 范围与传输绑定
+
+- 本协议用于 JAndMac Mac Host 与 Android 客户端之间的会话控制与单向视频传输。
+- **V1 传输：** USB 数据线 + `adb reverse tcp:27183 tcp:27183` + TCP。Host 仅监听 `127.0.0.1:27183`，Android 连接本机 `127.0.0.1:27183`。
+- TCP 是字节流：不保留消息边界；一次读可能包含半个消息、一个消息或多个消息。接收方必须按 `Length` 精确读取，正确处理短读与粘包。
+- Wi-Fi 传输属于 **M6 / V1.5**，不在 V1 范围；V1 不引入 UDP、不新增通用 `Transport` 抽象。协议与会话设计不得依赖 ADB 特有的行为（见 §10 与 `docs/ARCHITECTURE.md`）。
+- 所有多字节整数为**大端序（network byte order）**。
+
+---
+
+## 2. 帧格式（5 字节消息头）
+
+**M0-003 决策：保留 5 字节消息头，正式定义为 V1 线协议；不采用早期 SPEC 提议的 18 字节头（无 Magic / Version / Flags / Sequence）。**
+
+```text
+偏移  大小  字段      说明
+0     1     Type      u8，消息类型（见 §4）
+1     4     Length    u32，大端，Payload 的字节数（不含 5 字节头）
+5     N     Payload   N = Length 字节
+```
+
+- 单条消息总长 = `5 + Length`。
+- **最大消息体：`16 MiB`（16,777,216 字节 = `0x01000000`）。`Length > 16 MiB` 必须在分配缓冲区之前拒绝，并断开连接。**
+- `Length == 0` 仅对 `KEYFRAME_REQUEST`、`BYE` 合法（V1 目标，见 §7）。
+- 协议版本不在消息头中，而是在握手阶段协商（见 §3、§5.1、§5.2）。
+- 5 字节头本身可被任意 TCP 字节流解析；因为 TCP 有序可靠，V1 不提供跨帧显式序号，也不支持多路复用。
+
+---
+
+## 3. 版本与兼容策略
+
+**M0-003 决策：**
+
+1. **V1 正式支持 Host v3 ↔ Android v3。**
+2. Host 对 v1/v2 客户端仅保留**经测试验证的 best-effort** 兼容；未通过测试向量的旧客户端兼容不得对外承诺。
+3. **不承诺 Android v3 兼容历史旧 Host。**
+4. Android v3 必须根据实际协商结果或明确的布局标识解析 `CONFIG`，**不得仅依据本地 `VERSION` 常量猜测布局**；不支持的版本或布局必须明确拒绝并报告错误，不能误解析后继续运行。
+5. 不为历史版本兼容增加不必要的复杂度。
+
+### 3.1 版本协商与 CONFIG 布局判定（【V1 目标】）
+
+V1 引入 `AUTH` 作为 v3 会话的强制首步（§6.1、§5.2）：
+
+- **v3 连接路径：** Android v3 连接后先完成 `AUTH`；认证成功后发送 `HELLO`（`version = 3`）。Host 仅在认证通过后接受 v3 `HELLO`，并以 v3 布局发送 `CONFIG`。Android v3 只把已成功完成 `AUTH` 握手的 Host 视为 v3 对端；如果 `AUTH` 被拒绝、连接关闭或收到错误，必须报告认证/版本错误并停止重试，不得进入 `CONFIG` 解析。
+- **旧客户端 best-effort 路径（Host 可选）：** Host 可保留对以 `HELLO` 开头的旧 v1/v2 客户端的兼容；仅在该路径下按 `HELLO.version` 选择 v1/v2 的 `CONFIG` 布局。该兼容路径必须用测试向量逐项验证后才可声称支持；未验证时不得写入发布说明。
+- **旧 Host：** 历史旧 Host 不认识 `AUTH` 类型，收到 `AUTH` 会报未知类型并断开（或直接关闭连接）。Android v3 必须把这种情况视为“Host 不支持 v3/V1”，显示明确错误，**不得**尝试用 v1/v2 布局继续解析。当前 `35ae202` 的 Android 仍按本地 `VERSION=3` 解析 `CONFIG`，这是待修复缺陷，不是目标行为。
+
+### 3.2 版本号位置
+
+- 协议版本在 `HELLO` 载荷的 `version` 字段（u16）中声明；V1 的 Android 客户端固定发送 `version = 3`。
+- `CONFIG` 的布局按 §3.1 的协商结果决定；V1 不改变 v3 `CONFIG` 字段布局。
+
+---
+
+## 4. 消息类型总表
+
+方向简写：`A→H` = Android 客户端 → Mac Host；`H→A` = Mac Host → Android 客户端。
+
+| Type | 名称 | 方向 | 状态 | 说明 |
+|---|---|---|---|---|
+| `0x01` | `HELLO` | A→H | 【已实现】 | 设备信息与协议版本 |
+| `0x02` | `RESIZE` | A→H | 【已实现】 | 手机窗口/旋转后的新尺寸 |
+| `0x03` | `TOUCH` | A→H | 【已实现】 | 归一化原始触摸事件 |
+| `0x04` | `KEYFRAME_REQUEST` | A→H | 【已实现】 | 请求立即生成关键帧 |
+| `0x05` | `PING` | A→H | 【已实现】 | 心跳 / RTT 测量 |
+| `0x06` | `AUTH` | A→H | 【V1 目标】 | 每会话随机 Token 认证（**V1 必须**） |
+| `0x07` | `ERROR` | A→H | 【V1 目标】 | 手机端错误反馈（如解码失败） |
+| `0x81` | `CONFIG` | H→A | 【已实现】 | 流配置与参数集 |
+| `0x82` | `FRAME` | H→A | 【已实现】 | 视频访问单元 |
+| `0x83` | `ERROR` | H→A | 【V1 目标】 | Host 错误反馈（认证/协议/编码/采集等） |
+| `0x85` | `PONG` | H→A | 【已实现】 | `PING` 回显 |
+| `0x86` | `BYE` | H→A | 【已实现】 | Host 主动结束会话（单向） |
+| `0x87` | `CURSOR` | H→A | 【已实现】 | v2+ 能力位开启时的独立光标状态 |
+| — | `STYLUS` | A→H | 延后 V2 | 手写笔（M7） |
+| — | `QUALITY` | 双向 | 延后 V1.5/M6 | 动态质量反馈/调整 |
+
+说明：
+
+- `CURSOR` 及 `capabilities bit0` 是相对早期 SPEC 的合理演进（A 类），予以保留并正式纳入 V1 协议；未声明能力位的客户端由 Host 将光标合成进视频（`showsCursor = true`）。
+- `AUTH` 与 `ERROR` 的数值编号是本文件为 V1 预留的编号；实现时不得改变已分配的编号。`STYLUS`、`QUALITY` 在 V1 中未分配编号，收到未知类型一律按协议错误拒绝。
+- `BYE` 当前为 Host→Android 单向：Host 关闭/出错时发送；Android 主动断开表现为关闭 TCP 连接（不发送 `BYE`）。V1 保持当前单向语义，不要求双向 `BYE`。
+
+---
+
+## 5. 消息定义
+
+### 5.1 `HELLO`（`0x01`，A→H）【已实现：v1/v2/v3；V1 目标：仅 v3 为正式，严格校验】
+
+```text
+u16 version        协议版本；V1 客户端发送 3
+u16 width          设备显示像素宽度（当前窗口/面板方向下的宽度）
+u16 height         设备显示像素高度
+u16 dpi            屏幕像素密度
+u8  maxFps         设备最大刷新率（fps）
+u8  codecMask      硬件解码器支持位：bit0 = H.264，bit1 = HEVC
+u8  capabilities   能力位：bit0 = 独立光标覆盖层（CURSOR）
+```
+
+- 载荷长度：**v3 精确 11 字节**；v2 历史路径为 11 字节（含 `capabilities`）；v1 历史路径为 10 字节（无 `capabilities`，Host 视为 0）。
+- 字段语义与约束（V1 严格校验目标见 §7）：`width/height ∈ 64...8192`，`dpi ∈ 72...1000`，`maxFps ∈ 1...240`，`codecMask ∈ {0x01, 0x02, 0x03}`（至少声明一种硬件解码能力，未知位为 0），`capabilities` 仅允许 `bit0`（其余位为 0）。
+- V1 能力范围：`HELLO` 只上报像素尺寸、DPI、最大帧率、硬件解码 codec 掩码与光标能力位。完整的解码 profile/level 能力库、设备型号/Android 版本等字段延后到 V1.5/M6；V1 通过目标分辨率/基础编码能力校验与运行时失败反馈（`ERROR` + H.264 回退）处理设备差异（见 `docs/ARCHITECTURE.md` §8）。
+- 当前实现（`35ae202`）：Host 接受 `version ∈ {1, 2, 3}`，按 version 生成对应 CONFIG 布局；未做范围校验，多余字节被忽略；Android 固定 `VERSION=3`。V1 目标行为见 §3.1、§7。
+
+### 5.2 `AUTH`（`0x06`，A→H）【V1 目标，尚未实现；V1 必须】
+
+```text
+u8  method         认证方式；V1 仅定义 1 = per-session bearer token
+u16 tokenLength    Token 字节数；method=1 时必须为 32
+u8  token[32]      Token 原始字节（不得为可打印日志而编码进协议）
+```
+
+- 载荷长度：method=1 时精确为 `1 + 2 + 32 = 35` 字节。
+- 规则：
+  1. Android 建立 TCP 连接后**必须首先发送 `AUTH`**，之后才允许发送任何其他消息。
+  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。
+  3. Host 使用常数时间比较校验 token；`AUTH` 成功前**不得**创建/修改虚拟显示器、启动采集或编码、接受 `TOUCH`/`RESIZE`/`HELLO` 等任何有副作用的操作。
+  4. 认证失败：Host 发送 `ERROR(0x0002 AUTH_FAILED)` 并关闭连接；累计失败达到 **3 次**（同一 token 生命周期内）时，Host 立即作废该 token，需由 GUI 重新下发新 token 才能再次连接。
+  5. Token 为每次会话（GUI 一次“开始投屏”到停止/清理之间）随机生成的 32 字节（256 bit）凭据；**与当前 TCP 连接绑定**；连接断开、Host 停止或会话结束时立即失效；重连必须使用 GUI 重新下发的新 token。Android 不得复用已失效 token，未取得新 token 前只显示 `Reconnecting`/`Error` 状态。
+  6. Token 不得写入普通日志、错误消息（`ERROR` 的文本不得回显 token）、`ps` 可见的普通命令行参数或持久化配置。
+- Token 的安全传递方式与引导流程见 `docs/ARCHITECTURE.md` §6.3；此处只规定线上格式。
+- 不要求 `AUTH` 的独立成功 ACK：认证成功后 Android 直接发送 `HELLO`；Host 若拒绝则发 `ERROR` 并关闭。
+
+### 5.3 `CONFIG`（`0x81`，H→A）【已实现：v1/v2/v3；V1 正式基线：v3】
+
+v3 布局（V1 正式基线）：
+
+```text
+u8  codec            1 = H.264，2 = HEVC
+u16 width            编码/流像素宽度
+u16 height           编码/流像素高度
+u8  fps              流帧率（1...240）
+u16 displayWidthPt   虚拟显示器点宽度（0 = 未知）
+u16 displayHeightPt  虚拟显示器点高度（0 = 未知）
+u8  parameterSets... Annex B 参数集（VPS/SPS/PPS 或 SPS/PPS），长度 ≥ 1
+```
+
+- 载荷长度：`10 + parameterSets.count` 字节（最小 11 字节）。
+- 历史布局（仅 Host 旧客户端 best-effort 路径使用，Android v3 不解析）：v1 无 `fps` 和两个 `pt` 字段（6 字节固定头 + 参数集）；v2 有 `fps` 无两个 `pt` 字段（7 字节固定头 + 参数集）。当前 Android 仅在连接 v3 Host 时按 v3 解析是正确路径；按本地常量解析旧 Host 的缺陷随 V1 认证/协商一并修复。
+- `displayWidthPt/displayHeightPt` 是虚拟显示器的点尺寸（`CGDisplayBounds`），手机端只用于光标覆盖层按桌面比例渲染；未知时为 0，手机端回退到固定 14×21 dp。
+- 发送语义：Host 在编码器输出关键帧且参数集与上次不同时生成 `CONFIG`，且 `CONFIG` 在同一串行写队列中排在依赖它的 `FRAME` 之前。`CONFIG` 没有通用 ACK；但 **Android 解码器 `configure()` 失败必须通过 `ERROR(0x0020 DECODER_CONFIGURE_FAILED)` 反馈 Host**，Host 据此尝试 H.264 或明确终止并通知用户（见 §5.11、`docs/ARCHITECTURE.md` §8）。不得静默黑屏。
+
+### 5.4 `FRAME`（`0x82`，H→A）【已实现；V1 正式基线维持最小模型】
+
+```text
+u8  keyframe         1 = 关键帧，0 = 非关键帧（仅允许 0 或 1）
+u64 ptsMicros        呈现时间戳（微秒，Host 单调时钟）
+u8  accessUnit...    Annex B 访问单元，长度 ≥ 1
+```
+
+- 载荷长度：`9 + accessUnit.count`（最小 10 字节）。
+- codec 由当前生效的 `CONFIG` 确定；V1 不携带逐帧 codec ID 与 sequence number。M0-003 已正式接受该最小模型并更新 SPEC §7.4。
+- 参数集必须在依赖它的帧之前通过 `CONFIG` 送达；TCP 有序性保证顺序。
+- 最大访问单元：受整条消息 16 MiB 上限约束。
+
+### 5.5 `TOUCH`（`0x03`，A→H）【已实现；V1 目标：严格校验】
+
+```text
+u8  action           0 = down，1 = move，2 = up，3 = cancel
+u8  pointerId        指针 ID（当前客户端取 e.getPointerId(0)）
+u8  pointerCount     当前仍在屏幕上的手指数（1...10）
+u16 x                归一化 X，0...65535（相对视频/视图宽度）
+u16 y                归一化 Y，0...65535（相对视频/视图高度）
+```
+
+- 载荷长度：精确 7 字节。
+- 多指时 Android 发送当前仍按下手指的中点坐标（用于双指滚动）；手势识别（单击/双击/长按右击/拖动/双指滚动）在 **Host `InputInjector`** 完成，不在 Android 端识别。
+- V1 不包含 timestamp 与 display dimensions 字段；如未来需要延迟统计，再以兼容升级方式评估。坐标映射由 Host 使用当前虚拟显示器 bounds 与视频矩形完成（HiDPI/旋转/letterbox 由 Host 与手机各自按 CONFIG/视频矩形处理）。
+
+### 5.6 `RESIZE`（`0x02`，A→H）【已实现；V1 目标：严格校验】
+
+```text
+u16 width     新像素宽度（64...8192）
+u16 height    新像素高度（64...8192）
+u16 dpi       新 DPI（72...1000）
+```
+
+- 载荷长度：精确 6 字节。
+- Android 在旋转/折叠/窗口尺寸变化后防抖 300 ms 发送；Host 重建虚拟显示器与流并发送新 `CONFIG`。
+
+### 5.7 `KEYFRAME_REQUEST`（`0x04`，A→H）【已实现】
+
+- 载荷长度：精确 0 字节。
+- 仅在流已建立（收到 `CONFIG` 后）允许；Android 解码器重置/队列溢出/错误重建后请求立即生成关键帧。
+
+### 5.8 `PING`（`0x05`，A→H）与 `PONG`（`0x85`，H→A）【已实现】
+
+```text
+PING: u64 monotonicMicros    Android 单调时钟微秒值（载荷精确 8 字节）
+PONG: u64 echoed             Host 原样回显（载荷精确 8 字节）
+```
+
+- Android 连接后每 1 秒发送一次 `PING`；`PONG` 仅用于 socket RTT 观测，不代表端到端显示延迟。V1 目标：`PING` 仅在 `AUTH` 成功后允许（认证前发送按协议错误拒绝）。
+
+### 5.9 `CURSOR`（`0x87`，H→A）【已实现】
+
+```text
+u8  visible       1 = 显示光标，0 = 隐藏
+u8  shape         0 = 深色箭头（浅色内容背景），1 = 浅色箭头（深色内容背景）
+u16 x             归一化 X，0...65535（按虚拟显示器边界）
+u16 y             归一化 Y，0...65535
+```
+
+- 载荷长度：精确 6 字节。
+- 仅在 Host 收到 `HELLO.version >= 2` 且 `capabilities bit0 = 1` 时发送；否则 Host 将光标合成进视频。`visible/shape` 仅允许 0/1。
+
+### 5.10 `BYE`（`0x86`，H→A）【已实现】
+
+- 载荷长度：精确 0 字节。
+- Host 在正常关闭（SIGINT/SIGTERM/停止投屏）、或需要终止会话时发送，然后停流并清理；Android 收到后关闭连接并进入 `Reconnecting`/`Error` 状态，取得新的每会话 Token 前不得复用旧凭据重连（见 §5.2、V1 目标）。Android 主动结束不发送 `BYE`，由 TCP 关闭表达。
+
+### 5.11 `ERROR`（`0x07` A→H / `0x83` H→A）【V1 目标，尚未实现；V1 最小错误反馈必须】
+
+```text
+u16 code           错误码（见下表）
+u16 messageLength  UTF-8 文本长度，0...512
+u8  message...     UTF-8 诊断文本（可为空）；不得包含 token 或敏感屏幕内容
+```
+
+- 载荷长度：`4 + messageLength`，总载荷不超过 516 字节。
+- V1 错误码（预留；实现任务可增加新码但不得改变已有含义）：
+
+| 错误码 | 名称 | 方向 | 触发场景 |
+|---|---|---|---|
+| `0x0001` | `AUTH_REQUIRED` | H→A | 认证成功前收到 `AUTH` 以外的消息 |
+| `0x0002` | `AUTH_FAILED` | H→A | Token 不匹配/已失效 |
+| `0x0003` | `AUTH_TIMEOUT` | H→A | 连接后 5 秒内未完成认证 |
+| `0x0010` | `UNSUPPORTED_VERSION` | H→A | `HELLO.version` 不受支持 |
+| `0x0011` | `MALFORMED_MESSAGE` | 双向 | 长度、字段范围、尾随字节、未知类型等不合法 |
+| `0x0012` | `UNEXPECTED_MESSAGE` | H→A | 消息顺序/状态不允许（如未认证的 `TOUCH`） |
+| `0x0013` | `MESSAGE_TOO_LARGE` | 双向 | `Length > 16 MiB` |
+| `0x0020` | `DECODER_CONFIGURE_FAILED` | A→H | MediaCodec 配置失败（含低延迟与标准模式均失败） |
+| `0x0021` | `DECODER_RUNTIME_FAILED` | A→H | 运行中解码器错误且本地重建仍失败/超过重试上限 |
+| `0x0030` | `ENCODER_INIT_FAILED` | H→A | VideoToolbox 编码器创建失败（含 H.264 回退仍失败） |
+| `0x0031` | `ENCODER_RUNTIME_FAILED` | H→A | 运行中编码失败且重建/回退失败 |
+| `0x0040` | `CAPTURE_FAILED` | H→A | ScreenCaptureKit 停止/重建失败 |
+| `0x0041` | `DISPLAY_TERMINATED` | H→A | 虚拟显示器被系统终止且无法恢复 |
+| `0x0050` | `INTERNAL_ERROR` | 双向 | 未归类的内部失败 |
+
+- 发送语义：协议/认证失败时 Host 可在发送 `ERROR` 后关闭连接；解码失败时 Android 发送 `ERROR` 后等待 Host 切换 H.264（重建新流并重发 `CONFIG`）或收到 Host 终止；Host 决定终止时发送 `ERROR` + `BYE` 并关闭连接，同时通知 GUI 显示明确错误。任何一方都不得无限循环重试或静默黑屏（具体重试上限见 `docs/ARCHITECTURE.md` §7.2、§8）。
+- 不要求通用 ACK；`ERROR` 只用于失败/拒绝反馈。
+
+---
+
+## 6. 会话与握手顺序
+
+### 6.1 V1 目标顺序（含安全握手）
+
+```text
+[GUI] 选择设备 → 生成每会话随机 token → 安全下发给 Host 与 Android
+Android                      TCP 连接                      Host
+   │─────────────────────────── connect ─────────────────────>│
+   │  (5 s 内) AUTH(0x06)                                      │
+   │──────────────────────────────────────────────────────────>│  校验 token（常数时间）
+   │                                                           │  成功：标记连接已认证；失败：ERROR + 关闭
+   │  HELLO(0x01, version=3)                                   │
+   │──────────────────────────────────────────────────────────>│  严格校验；创建/复用虚拟显示器
+   │                                                           │  启动采集 + 编码器（HEVC 优先）
+   │  PING(0x05) 每秒（认证后任意阶段允许）                    │
+   │──────────────────────────────────────────────────────────>│
+   │                        CONFIG(0x81, v3)                   │
+   │<──────────────────────────────────────────────────────────│
+   │  configure 成功 → 进入渲染；失败 → ERROR(DECODER_CONFIGURE_FAILED) → Host 回退 H.264 或终止
+   │                        FRAME(0x82)...                    │
+   │<──────────────────────────────────────────────────────────│
+   │  TOUCH / RESIZE / KEYFRAME_REQUEST                        │
+   │──────────────────────────────────────────────────────────>│
+   │  CURSOR(0x87)（若 capabilities bit0 且 v2+）              │
+   │<──────────────────────────────────────────────────────────│
+   │  ERROR(0x07)（解码 configure/运行失败时）                 │
+   │──────────────────────────────────────────────────────────>│
+   │                        BYE(0x86) / ERROR                  │
+   │<──────────────────────────────────────────────────────────│  关闭连接、停流、清理会话 token
+```
+
+### 6.2 状态与允许消息矩阵（【V1 目标】）
+
+| 连接状态 | 允许收到的 Android→Host 消息 | 说明 |
+|---|---|---|
+| 已接受、未认证（≤ 5 s） | `AUTH` | 其他任何消息 → `ERROR(AUTH_REQUIRED)` 并断开；超时 → `ERROR(AUTH_TIMEOUT)` 并断开 |
+| 已认证、未 `HELLO` | `HELLO`、`PING` | 重复 `AUTH` → 拒绝；`TOUCH`/`RESIZE`/`KEYFRAME_REQUEST` → `ERROR(UNEXPECTED_MESSAGE)` |
+| 已 `HELLO`、流未启动（建屏中） | `PING`、`RESIZE` | `TOUCH` 在显示器尚不可用时忽略或拒绝（V1 目标：拒绝并报告）；收到 Host `CONFIG` 后进入流状态 |
+| 流已启动（收到 `CONFIG`） | `PING`、`RESIZE`、`TOUCH`、`KEYFRAME_REQUEST`、`ERROR` | 任意新 `HELLO` 视为协议错误 |
+| 关闭中 / 已关闭 | 不再处理；丢弃/关闭 | 清理资源、令牌与回调 |
+
+- 当前实现（`35ae202`）：无认证状态；`Session.received` 在 `HELLO` 前即可接受 `TOUCH`/`RESIZE`；除全局 16 MiB 外无逐消息校验。以上矩阵为 V1 实现目标。
+
+### 6.3 超时与保活（现状与目标）
+
+- Host 接收超时：**3 秒**（`SO_RCVTIMEO`）；超时视为链路失效并断开（保留现有实现）。
+- Android 读取超时：**收到 `CONFIG` 前 30 秒**（容忍建屏等待），**收到 `CONFIG` 后收紧到 3 秒**（保留现有实现）。
+- Android 重连间隔 1 秒（保留现有实现；接入 V1 认证后仅在持有有效新 token 时重试，见 §5.2）。
+- Host 断开后保留虚拟显示器 **10 秒** 宽限（`reconnectGraceSeconds`），期间 Android 可重连；宽限到期销毁显示（保留现有实现）。
+- `AUTH` 超时：连接接受后 5 秒（V1 新增目标）。
+
+---
+
+## 7. 严格校验要求（【V1 目标】）
+
+V1 必须对每条入站消息实施以下校验；任一项不满足即视为非法消息：能判断连接仍可信时发送 `ERROR(MALFORMED_MESSAGE / UNEXPECTED_MESSAGE / MESSAGE_TOO_LARGE)` 后关闭，不能判断时直接关闭并清理。
+
+1. **长度校验**：先读 5 字节头；`Length > 16 MiB` 立即拒绝且不分配；然后按消息类型校验**精确长度**或最小长度（见各消息定义与下表）；读取失败/EOF/超时按断开处理。
+2. **类型校验**：仅接受 §4 中当前版本允许的 Type；未知类型（含 V1 未分配的 `STYLUS`/`QUALITY`）一律拒绝。
+3. **字段范围校验**：见下表；`u16` 归一化坐标天然在 `0...65535`，但 `action/shape/visible/keyframe/keyframe 标志` 等枚举必须落在允许集合。
+4. **尾随字节**：固定长度消息必须恰好等于规定长度；多余字节视为畸形（`MALFORMED_MESSAGE`），不得静默忽略。
+5. **顺序校验**：按 §6.2 状态矩阵；认证成功前不得产生任何显示/采集/编码/输入副作用。
+6. **输入参数校验**：`HELLO`/`RESIZE` 尺寸与 DPI、`TOUCH` 的 `action/pointerCount/pointerId`、`CURSOR`、`FRAME` 的 `keyframe` 等必须通过范围检查后才可进入显示/输入/解码路径。
+7. **CONFIG 校验**：`codec ∈ {1,2}`；`width/height ∈ 64...8192`；`fps ∈ 1...240`；`pt` 字段 `0...8192`（0 允许）；参数集非空且为 Annex B 起始码开头；`parameterSets` 长度至少 1。按协商的 v3 布局解析；解析失败即拒绝。
+8. **FRAME 校验**：`keyframe ∈ {0,1}`；载荷 ≥ 10 字节（至少 1 字节访问单元）；访问单元按 Annex B 传给解码器。
+9. **向量化测试**：每条合法/非法边界必须有测试向量（见 `docs/PROTOCOL-TEST-VECTORS.md`）；实现任务必须补齐自动化测试。
+
+### 7.1 固定/最小长度与字段范围速查（V1 目标）
+
+| 消息 | 载荷长度（字节） | 关键字段约束 |
+|---|---|---|
+| `HELLO` v3 | 精确 11 | `version=3`；`w/h 64...8192`；`dpi 72...1000`；`maxFps 1...240`；`codecMask ∈ {1,2,3}`；`capabilities` 仅 bit0（`0x00`/`0x01`） |
+| `AUTH` | 精确 35（method=1） | `method=1`；`tokenLength=32` |
+| `RESIZE` | 精确 6 | `w/h 64...8192`；`dpi 72...1000` |
+| `TOUCH` | 精确 7 | `action ∈ {0,1,2,3}`；`pointerId 0...31`；`pointerCount 1...10` |
+| `KEYFRAME_REQUEST` | 精确 0 | — |
+| `PING` | 精确 8 | 任意 `u64` |
+| `CONFIG` v3 | `10 + N`，N ≥ 1 | `codec ∈ {1,2}`；`w/h 64...8192`；`fps 1...240`；`pt 0...8192`；参数集 Annex B 非空 |
+| `FRAME` | `9 + N`，N ≥ 1 | `keyframe ∈ {0,1}`；Annex B 访问单元 |
+| `PONG` | 精确 8 | 原样回显 |
+| `BYE` | 精确 0 | — |
+| `CURSOR` | 精确 6 | `visible ∈ {0,1}`；`shape ∈ {0,1}` |
+| `ERROR` | `4 + M`，M ≤ 512 | `code` 为已定义错误码；UTF-8 文本；不含 token/敏感内容 |
+
+> 以上范围数值（如 `64...8192`、`5 s`、`3 次`、`512` 字节）是本规范为 V1 定义的具体边界；实现任务若需调整，必须先更新本文件与测试向量，不得静默偏离。
+
+---
+
+## 8. 错误反馈与终止语义（【V1 目标】）
+
+- **协议/认证错误**：接收方发送 `ERROR`（若连接仍可写）后关闭 TCP；Host 停止当前流/清理会话状态；GUI 与 Android 都必须呈现明确失败，不允许停留在“已连接”假象。
+- **解码器配置失败**：Android 在 `CONFIG` 到达后 `MediaCodec.configure()`（低延迟与标准模式）均失败时，发送 `ERROR(DECODER_CONFIGURE_FAILED)`；Host 若当前为 HEVC 且手机支持 H.264，则以 H.264 重建流并重发 `CONFIG`，否则发送 `ERROR(INTERNAL_ERROR/ENCODER_INIT_FAILED)` + `BYE` 终止并通知 GUI。完整重试策略见 `docs/ARCHITECTURE.md` §8。
+- **解码器运行失败**：Android 本地用同一配置重建一次；仍失败则发送 `ERROR(DECODER_RUNTIME_FAILED)`，由 Host 按上一条决定 H.264 回退/终止。
+- **编码器/采集/显示器失败**：Host 按 `docs/ARCHITECTURE.md` §8.2 的状态机处理；无法恢复时发送对应 `ERROR` + `BYE` 并通知 GUI。
+- **正常关闭**：Host 发送 `BYE` 后清理；Android 关闭连接。Android 退出/关闭 socket 不发送 `BYE`。
+
+---
+
+## 9. 安全说明（摘要）
+
+- USB 场景下 Host 仅绑定 `127.0.0.1`，`adb reverse` 将端口转发到手机回环；ADB 授权只保证设备被允许调试，**不等于**连接到端口的应用/进程身份可信。因此 V1 要求每会话随机 token + `AUTH`，认证成功前无任何副作用（详见 §5.2）。
+- Token 不写入普通日志、不进入普通命令行参数、不持久化；具体引导与传递流程见 `docs/ARCHITECTURE.md` §6.3。
+- USB token 认证与未来 Wi-Fi 的配对、加密、会话过期不是同一机制；Wi-Fi 安全方案在 M6/V1.5 独立设计，不能把 USB 方案直接套用到局域网。
+
+---
+
+## 10. 与传输解耦的边界
+
+- V1 不新增通用 `Transport` 抽象（M0-003 决策，M6/V1.5 再评估）；但协议编解码与会话逻辑不得依赖 ADB 具体行为（例如不得在协议层调用 adb、不得假设设备序列号）。
+- 当前 `Server.swift` 同时负责 TCP socket、分帧、读写队列与统计，`Connection.kt` 同时负责 socket、重连、分帧与分发；V1 修复认证/状态机/有界队列时可在不改变线格式的前提下自然划清连接边界，为 M6 复用协议与视频/输入业务逻辑留出空间。
+- 未来 Wi-Fi（M6）将新增发现、配对、认证、加密、质量反馈与自适应码率；`FRAME`/`CONFIG`/`TOUCH`/`CURSOR` 等业务载荷应可复用。
+
+---
+
+## 11. 当前实现与 V1 目标差异清单（截至 `35ae202`）
+
+| 项目 | 当前实现 | V1 目标（本规范） | 处理任务（计划） |
+|---|---|---|---|
+| `AUTH` | 未实现；任何连接直接进入 `HELLO` | 必须，认证前无副作用（§5.2、§6.1） | M5-007 |
+| `ERROR` | 未实现；失败靠断开/日志表达 | 必须，最小错误码表（§5.11） | M5-007 |
+| 严格校验 | 仅全局 16 MiB 与若干最小长度；多余字节忽略；无范围/顺序校验 | §7 全量校验 + 测试向量 | M5-007 |
+| CONFIG 布局协商 | Android 用本地 `VERSION=3` 判断；旧 Host 不兼容 | §3.1：按协商版本/布局；不支持明确拒绝 | M5-007 |
+| 解码失败反馈 | configure 失败静默；onError 本地重建同一配置 | `ERROR` 反馈 + Host H.264 回退/终止（§8） | M5-009 |
+| HEVC 运行时回退 | 创建失败直接 BYE；运行失败仅请求关键帧 | 有界重建并尝试 H.264（§8） | M5-009 |
+| 编码器/采集/显示器失败 | 见 ARCHITECTURE §8.1，当前多处只记日志 | 检测→停流→清理→通知 GUI/Android；有界重试一次 | M5-008 |
+| 控制消息写队列 | 无界；断线清理等待 `writeQueue.sync` | 有界/合并，隔离慢客户端与阻塞写 | M5-008 |
+
+> 计划任务编号对应 `DEVELOPMENT_PLAN.md` 的 M5-007 / M5-008 / M5-009。
+
+---
+
+## 12. 修订与单一真源
+
+- 本文件是 JAndMac **线协议的唯一详细规范**；`SPEC.md §7` 保留需求级摘要并指向本文件；`README.md`、`docs/BUILDING.md` 中的协议段落仅为摘要，与本文冲突时以本文与 `SPEC.md` 为准。
+- 任何协议格式/兼容性变更必须：先更新本文件与测试向量、记录 ADR、同步 `SPEC.md` 与两端实现；不得静默改变线上行为（`AGENTS.md` Rule 8）。
+- 当前实现代码注释仍写 “Wire protocol v2”（`Protocol.swift:3`、`Protocol.kt:5`），属于已知文档漂移（M0-003 E2）；代码修正不在 M0-004 范围（本任务仅文档同步，不改源码）。

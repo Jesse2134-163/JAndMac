@@ -6,7 +6,7 @@
 
 JAndMac is a native macOS + Android application that turns an Android phone or tablet into a real extended display for macOS.
 
-The project uses a virtual display on macOS and streams its rendered content to an Android device over USB or Wi-Fi.
+The project uses a virtual display on macOS and streams its rendered content to an Android device. V1 uses USB only; Wi-Fi is planned for V1.5 / M6.
 
 The Android device acts as an independent display, not merely a screen-mirroring client.
 
@@ -62,9 +62,10 @@ Keep the macOS and Android applications independent, with a clearly defined comm
 ### macOS Host
 
 - Language: Swift
-- Minimum target: macOS 14 Sonoma
+- Build deployment target: macOS 14 Sonoma
+- V1 official validation baseline: macOS 26.x on Apple Silicon (see `SPEC.md` §2 and `docs/adr/0001-v1-technical-baseline.md`; macOS 14/15 and Intel are not formally committed until tested)
 - Build system: Swift Package Manager
-- Application UI: SwiftUI or AppKit
+- Application UI: SwiftUI (V1 independent window control center; AppKit only where needed)
 - Virtual display: CGVirtualDisplay-based implementation
 - Display management: CoreGraphics
 - Screen capture: ScreenCaptureKit
@@ -86,9 +87,10 @@ Encapsulate all private API usage behind a dedicated adapter.
 ### Android Client
 
 - Language: Kotlin
-- Minimum Android version: Android 12, subject to device validation
+- Build `minSdk`: 31 (Android 12+), subject to device validation
+- V1 official validation baseline: Android 16 on OnePlus Pad 2 Pro (OPD2413); Android 12–15 and other devices are not formally committed until tested
 - Build system: Gradle
-- UI: Native Android
+- UI: Native Android (full-screen rendering + minimal V1 connection state display: Waiting / Connecting / Connected / Reconnecting / Error)
 - Video decoding: MediaCodec
 - Video rendering: SurfaceView
 - Input capture: MotionEvent
@@ -99,20 +101,21 @@ Avoid Flutter, React Native, and unnecessary cross-platform frameworks.
 
 ### Communication
 
-- Initial transport: USB + ADB Reverse
-- Future transport: Wi-Fi
-- Initial video codecs: HEVC and H.264
-- Protocol: JAndMac Protocol
+- V1 transport: USB + ADB Reverse (TCP loopback); Wi-Fi is deferred to M6 / V1.5
+- Initial video codecs: HEVC preferred, H.264 fallback (including V1 encoder fallback and decoder-failure feedback requirements)
+- Protocol: JAndMac Protocol v3, 5-byte header `Type u8 + Length u32 big-endian + Payload`; `docs/PROTOCOL.md` is the authoritative wire specification
 - Control messages: TCP
 - Video transport: TCP in the initial implementation
+- V1 required control messages: `AUTH` (per-session random token) and minimal `ERROR`; `STYLUS` is deferred to V2/M7 and `QUALITY` to V1.5/M6
+- V1 does not introduce a generic `Transport` abstraction, does not rewrite the USB network stack, and does not depend on ADB-specific behavior in protocol/session design
 
-Do not introduce UDP until a measured performance requirement justifies it.
+Do not introduce UDP until a measured performance requirement justifies it (not in V1).
 
 ---
 
 ## 4. Repository Structure
 
-Maintain the following target structure:
+Keep this section aligned with the actual repository tree; do not invent aspirational top-level directories. Current baseline:
 
 ```text
 JAndMac/
@@ -120,45 +123,35 @@ JAndMac/
 ├── SPEC.md
 ├── DEVELOPMENT_PLAN.md
 ├── README.md
-├── CHANGELOG.md
 ├── LICENSE
 │
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── PROTOCOL.md
+│   ├── PROTOCOL-TEST-VECTORS.md
 │   ├── BUILDING.md
-│   ├── INSTALLATION.md
-│   ├── TROUBLESHOOTING.md
-│   └── PERFORMANCE.md
+│   ├── M0-003-TECHNICAL-REVIEW.md
+│   ├── IMPLEMENTATION_GAP_REPORT.md
+│   ├── REFERENCE_ANALYSIS.md
+│   └── adr/
+│       └── 0001-v1-technical-baseline.md
 │
-├── host-macos/
-│   ├── Package.swift
-│   ├── Sources/
-│   │   └── JAndMac/
-│   ├── Tests/
-│   └── Resources/
+├── host-mac/                    macOS Host (SwiftPM, product jandmac)
+│   └── Sources/JAndMacHost/
 │
-├── client-android/
-│   ├── settings.gradle.kts
-│   ├── build.gradle.kts
+├── client-android/              Android client (Gradle, app module)
 │   └── app/
 │
-├── protocol/
-│   ├── PROTOCOL.md
-│   └── test-vectors/
+├── gui-mac/                     SwiftUI control center (JAndMac.app)
+│   └── Sources/JAndMacGUI/
 │
-├── scripts/
-│   ├── build.sh
-│   ├── install.sh
-│   ├── run.sh
-│   ├── stop.sh
-│   ├── doctor.sh
-│   └── package.sh
+├── scripts/                     env.sh, build-all.sh, check-setup.sh,
+│                                make-signing-cert.sh, run.sh, stop.sh
 │
-└── assets/
-    ├── icons/
-    └── screenshots/
+└── assets/                      app icon source and derived assets
 ```
+
+The protocol test-vector document lives in `docs/PROTOCOL-TEST-VECTORS.md`; do not create a separate `protocol/` directory unless a later approved task needs executable shared vectors. Add other documentation (`INSTALLATION.md`, `TROUBLESHOOTING.md`, `PERFORMANCE.md`, `CHANGELOG.md`) only when the relevant task requires them.
 
 Do not create all directories and files at once without a functional requirement.
 
@@ -216,6 +209,8 @@ Do not assume a public Swift API exists.
 
 Do not allow other modules to directly depend on undocumented CGVirtualDisplay implementation details.
 
+Status note: the current `VirtualDisplay` type is the single encapsulation point and satisfies private-API isolation. The `VirtualDisplayProvider` protocol abstraction is deferred and is **not** a V1 requirement; do not introduce an abstraction solely for its own sake.
+
 ### 5.3 Hardware acceleration
 
 Prefer hardware encoding and decoding.
@@ -244,7 +239,7 @@ When the consumer falls behind:
 - Request a keyframe when decoder recovery is required.
 - Record dropped-frame metrics.
 
-Never allow an indefinitely growing video queue.
+Never allow an indefinitely growing video queue. Control-message queues must also be bounded or coalesced (e.g. cursor/pong latest value, priority for error/bye/config); slow clients and blocking writes must not grow memory indefinitely or block disconnect cleanup. (V1 requirement; current Host write queue is unbounded and must be fixed in M5-008.)
 
 ### 5.5 Resource lifecycle
 
@@ -261,6 +256,8 @@ Every session must support:
 Ensure that sockets, capture streams, encoders, decoders, display resources, and callbacks are released correctly.
 
 Avoid retain cycles and uncontrolled background tasks.
+
+V1 failure-handling constraints: failures (ScreenCaptureKit, CGVirtualDisplay termination, VideoToolbox, MediaCodec, socket/auth) must be detected, stop the old stream, clean up resources, and notify GUI/Android; at most one bounded retry for a recoverable transient failure; stale callbacks must not affect a newer connection (connection generation or equivalent); never show "streaming" while the display is actually black.
 
 ---
 
@@ -398,10 +395,11 @@ When changing architecture or protocol:
 
 - Update SPEC.md if a product or technical requirement changes.
 - Update docs/ARCHITECTURE.md for architectural changes.
-- Update docs/PROTOCOL.md for protocol changes.
+- Update docs/PROTOCOL.md for protocol changes and keep docs/PROTOCOL-TEST-VECTORS.md in sync.
+- Record significant technical decisions in docs/adr/.
 - Update CHANGELOG.md for user-visible changes.
 
-Do not silently change protocol compatibility.
+Do not silently change protocol compatibility. The official document hierarchy is: `SPEC.md` (requirements) → `docs/PROTOCOL.md` (wire protocol) / `docs/ARCHITECTURE.md` (implementation architecture) → `docs/adr/` (decisions) → `docs/PROTOCOL-TEST-VECTORS.md` (verification).
 
 ### Rule 9: Git
 
@@ -524,14 +522,14 @@ Do not use network ping time as a substitute for end-to-end display latency.
 - Do not transmit display content to external servers.
 - Do not introduce cloud dependencies.
 - Do not store screen recordings by default.
-- Authenticate future Wi-Fi connections.
-- Validate incoming message lengths.
-- Validate message types and protocol versions.
-- Reject malformed messages.
-- Avoid exposing unrestricted control ports.
-- Keep diagnostic logs free of sensitive screen content.
-
-USB mode should only accept connections associated with the authorized ADB session.
+- **USB V1 (required):** generate a fresh per-session random 32-byte token (CSPRNG), authenticate with `AUTH` on every connection, and allow no display/capture/encoding/input side effect before authentication succeeds. Bind the token to the current TCP connection; invalidate it on disconnect, Host stop, or session end; enforce a 5-second auth timeout, a failure limit (3 failures), and constant-time comparison.
+- Token handling: never put tokens in ordinary logs, error text, plain command-line arguments, or persistent configuration. Use the safe bootstrap design in `docs/ARCHITECTURE.md` §6.3 (inherited pipe/restricted IPC for GUI→Host; app-private channel for GUI→Android) and verify it on the target device.
+- Do not treat ADB authorization as application-level authentication: any process on the Mac or network-capable app on the phone can reach the forwarded loopback port once ADB is authorized.
+- USB token authentication is not Wi-Fi security. Wi-Fi requires independent pairing, key exchange, encryption/integrity, and session expiration (M6/V1.5).
+- Validate incoming message lengths (reject > 16 MiB before allocation), types, field ranges, trailing bytes, protocol versions, and handshake/message order; reject malformed messages and clean up the connection.
+- Provide minimal `ERROR` feedback for protocol/auth/decoder/encoder/capture/display failures; no silent black screen.
+- Avoid exposing unrestricted control ports; Host binds loopback (`127.0.0.1`) only in V1.
+- Keep diagnostic logs free of sensitive screen content and tokens.
 
 ---
 
@@ -539,7 +537,9 @@ USB mode should only accept connections associated with the authorized ADB sessi
 
 Follow DEVELOPMENT_PLAN.md strictly.
 
-Current implementation order:
+Current baseline (Git `main` `35ae202`): a working prototype with feature scope ahead of the original plan. M0-001/M0-003 are done; **M0-002 is waived/exempt** by the project owner and no longer blocks development; M0-004 documentation synchronization is pending project-owner review. Remaining V1 hardening tasks are M5-007 (protocol/auth/validation), M5-008 (session state/recovery/bounded queues/Android status UI), M5-009 (codec fallback/feedback), M5-010 (V1 baseline acceptance); do not start them automatically. Wi-Fi / Transport abstraction / `QUALITY` remain M6/V1.5; stylus and advanced features remain M7/V2+.
+
+Historical implementation order:
 
 1. Source code research and validation
 2. Virtual display POC
