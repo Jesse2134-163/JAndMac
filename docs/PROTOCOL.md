@@ -1,7 +1,7 @@
 # JAndMac 协议规范（V1 线协议基线）
 
-**状态：** V1 线协议规范（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `220be99` + 待提交的审计 E.1 源码修复）
-**对应代码基线：** Git `main` 提交 `220be99`（审计 E.1 写路径与代际修复在工作区待提交）。M5-007B/C/D 三端源码均已实现 AUTH/ERROR 与严格校验；自动化基线 Host 94/94、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 与全链路验收仍待完成；Android 稳态入站严格校验与 CONFIG 协商解析仍待审计 P2-6；解码失败反馈与 HEVC→H.264 运行时回退待 M5-009。**
+**状态：** V1 线协议规范（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `029e2ea`）
+**对应代码基线：** Git `main` 提交 `029e2ea`（含审计 E.1 写路径与代际修复）。M5-007B/C/D 三端源码均已实现 AUTH/ERROR 与严格校验；自动化基线 Host 94/94、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 与全链路验收仍待完成；Android 稳态入站严格校验与 CONFIG 协商解析仍待审计 P2-6；解码失败反馈与 HEVC→H.264 运行时回退待 M5-009。**
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
 **M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）

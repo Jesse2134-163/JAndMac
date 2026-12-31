@@ -1,7 +1,7 @@
 # JAndMac 架构说明（V1 基线）
 
-**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `220be99` + 待提交的审计 E.1 源码修复）
-**代码基线：** Git `main` 提交 `220be99`（文档基线同步已提交；审计 E.1 写路径与代际修复在工作区待提交）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 94/94、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 全量验收仍待完成，不得据此宣称 V1 认证已通过平台验收。**
+**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `029e2ea`）
+**代码基线：** Git `main` 提交 `029e2ea`（含文档基线同步与审计 E.1 写路径/代际修复）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 94/94、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 全量验收仍待完成，不得据此宣称 V1 认证已通过平台验收。**
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **协议细节：** [`docs/PROTOCOL.md`](PROTOCOL.md)
 

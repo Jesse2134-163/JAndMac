@@ -1,6 +1,6 @@
 # JAndMac 协议测试向量（V1 基线）
 
-**状态：** Git `main` `220be99` + 待提交审计 E.1 源码修复的测试向量与自动化覆盖（2026-12-31 实测：Host XCTest 94/94、GUI XCTest 127/127、Android JUnit4 85/85，合计 306 用例全通过）。M5-007B/C/D 三端 AUTH/ERROR、Host `AuthGate`、GUI Token 交付与状态机、Android Token 文件/AUTH 首发/retry-exhausted 通知均已落地并有自动化测试；**M5-007D 真机场景 A–H、O1–O11 / T-01–T-25 实机验收仍待执行，不得据此宣称 V1 平台认证已通过验收。**
+**状态：** Git `main` `029e2ea` 的测试向量与自动化覆盖（2026-12-31 实测：Host XCTest 94/94、GUI XCTest 127/127、Android JUnit4 85/85，合计 306 用例全通过）。M5-007B/C/D 三端 AUTH/ERROR、Host `AuthGate`、GUI Token 交付与状态机、Android Token 文件/AUTH 首发/retry-exhausted 通知均已落地并有自动化测试；**M5-007D 真机场景 A–H、O1–O11 / T-01–T-25 实机验收仍待执行，不得据此宣称 V1 平台认证已通过验收。**
 **协议规范：** [`docs/PROTOCOL.md`](PROTOCOL.md)  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)  
 **实现设计与测试覆盖矩阵：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（§9 覆盖矩阵 T-01–T-25）
@@ -204,7 +204,7 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 
 ## 4. 自动化测试落地要求（M5-007 任务）
 
-**自动化基线（Git `220be99` + 待提交审计 E.1 修复，2026-12-31 实测）：** Swift `host-mac/Tests/JAndMacProtocolTests/`（94/94，含新增 5 项写队列合并/上界/优先级、写超时与 TOUCH 代际/bounds 用例，XCTest，`swift test --package-path host-mac --disable-sandbox`）、`gui-mac/Tests/JAndMacGUITests/`（127/127，`swift test --package-path gui-mac --disable-sandbox`）；Kotlin `client-android/app/src/test/java/dev/jandmac/`（85/85，JUnit4，`:app:testDebugUnitTest`）。覆盖 1.1–1.12、1.2 拒绝、N1–N24、AUTH 固定 Token 双端逐字节一致、ERROR 长度 0/512/513 与非法 UTF-8、头大小端、零载荷、16 MiB 边界与超限、短读/粘包/跨包/EOF、未知类型、尾随字节与全部字段边界；Host `AuthGate`/回环集成与真实子进程 Token 重发、GUI `GuiAuthSession`/状态行、`HostProcess` 管道、Android `SessionTokenFile`/`AndroidAuthState`/`ConnectionAuth` 均有专门测试。**上述为源码级自动化验证；重连场景 A–H、O1–O11 / T-01–T-25 的真机验收仍待 M5-007D。**
+**自动化基线（Git `029e2ea`，2026-12-31 实测）：** Swift `host-mac/Tests/JAndMacProtocolTests/`（94/94，含新增 5 项写队列合并/上界/优先级、写超时与 TOUCH 代际/bounds 用例，XCTest，`swift test --package-path host-mac --disable-sandbox`）、`gui-mac/Tests/JAndMacGUITests/`（127/127，`swift test --package-path gui-mac --disable-sandbox`）；Kotlin `client-android/app/src/test/java/dev/jandmac/`（85/85，JUnit4，`:app:testDebugUnitTest`）。覆盖 1.1–1.12、1.2 拒绝、N1–N24、AUTH 固定 Token 双端逐字节一致、ERROR 长度 0/512/513 与非法 UTF-8、头大小端、零载荷、16 MiB 边界与超限、短读/粘包/跨包/EOF、未知类型、尾随字节与全部字段边界；Host `AuthGate`/回环集成与真实子进程 Token 重发、GUI `GuiAuthSession`/状态行、`HostProcess` 管道、Android `SessionTokenFile`/`AndroidAuthState`/`ConnectionAuth` 均有专门测试。**上述为源码级自动化验证；重连场景 A–H、O1–O11 / T-01–T-25 的真机验收仍待 M5-007D。**
 
 - 协议编解码函数应可在不启动网络/显示器的情况下进行单元测试（Swift + Kotlin 两端各自实现基于上述向量的编解码/校验测试）。
 - 至少覆盖：每条合法消息 round-trip；N1–N24；O1–O11；第 3 节分帧边界（可用内存管道/ByteArrayInputStream/流式测试）；`Length` 上限边界；错误码/`ERROR` 文本长度上限。
