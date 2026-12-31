@@ -158,11 +158,15 @@ final class AuthServerIntegrationTests: XCTestCase {
         return try? parseError(type: type, payload: payload)
     }
 
-    private func waitForEOF(_ fd: Int32) -> Bool {
+    /// `allowReset` is for tests that deliberately write to a peer after the server closed the
+    /// connection: unread late bytes make the kernel emit RST, so the local `recv` reports
+    /// `ECONNRESET` instead of a clean FIN (`0`). Both mean the connection is gone.
+    private func waitForEOF(_ fd: Int32, allowReset: Bool = false) -> Bool {
         var b: UInt8 = 0
         let n = recv(fd, &b, 1, 0)
         if n == 0 { return true }
-        if n < 0 && (errno == EINTR) { return waitForEOF(fd) }
+        if n < 0 && errno == EINTR { return waitForEOF(fd, allowReset: allowReset) }
+        if n < 0 && allowReset && errno == ECONNRESET { return true }
         return false
     }
 
@@ -412,7 +416,9 @@ final class AuthServerIntegrationTests: XCTestCase {
         _ = sendAll(fd, Data(msg[30...]))
         let err = readError(fd)
         XCTAssertEqual(err?.code, ProtocolErrorCode.authTimeout.rawValue)
-        XCTAssertTrue(waitForEOF(fd))
+        // Trailing bytes were sent after the absolute deadline, so the server may close with
+        // unread data and the kernel answers with RST rather than a clean FIN.
+        XCTAssertTrue(waitForEOF(fd, allowReset: true))
         XCTAssertTrue(waitUntil { server.tokenState == .delivered && server.authSlotConnectionID == nil })
         XCTAssertEqual(server.tokenFailureCount, 0)
         XCTAssertTrue(status.lines.contains { $0.hasPrefix("AUTH_TIMEOUT ") })

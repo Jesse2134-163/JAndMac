@@ -22,6 +22,11 @@ final class InputInjector {
     /// Latest static mute generation whose gesture cleanup fully released all held buttons on `queue`.
     /// A generation with a failed MouseUp stays unmarked so a later TOUCH retries cleanup.
     private var cleanedMuteGeneration: UInt64 = 0
+    /// Stream/display generation shared with `Session`. Published synchronously on `Session.queue`
+    /// at stream start/stop and guarded by `streamGenerationLock`, so a bump is visible to TOUCH
+    /// blocks already queued on `queue` (a FIFO `queue.async` bump could not overtake them).
+    private let streamGenerationLock = NSLock()
+    private var streamGeneration: UInt64 = 0
     private let longPressDelayMs: Int
     private let postEvent: (CGEventType, CGPoint, CGMouseButton, Int) -> Bool
 
@@ -84,19 +89,51 @@ final class InputInjector {
     }
 
     func handle(_ t: Touch, displayID: CGDirectDisplayID, isActive: (() -> Bool)? = nil) {
+        handle(t, bounds: CGDisplayBounds(displayID), streamGeneration: nil, isActive: isActive)
+    }
+
+    /// Converts normalized TOUCH coordinates using the exact `bounds` snapshot shared by
+    /// CURSOR/CONFIG (P1-3/P1-4). `streamGeneration` is checked again on the injector queue so
+    /// an event queued before a RESIZE cannot execute against the new display mode.
+    func handle(_ t: Touch, bounds: CGRect, streamGeneration expectedGeneration: UInt64? = nil,
+                isActive: (() -> Bool)? = nil) {
         let mute = Self.currentMuteState
         guard !mute.muted else { return }
-        let b = CGDisplayBounds(displayID) // global coordinates, points
-        let p = CGPoint(x: b.minX + Double(t.x) / 65535 * b.width, y: b.minY + Double(t.y) / 65535 * b.height)
-        enqueue(t, p, muteGeneration: mute.generation, isActive: isActive)
+        let p = CGPoint(x: bounds.minX + Double(t.x) / 65535 * bounds.width,
+                        y: bounds.minY + Double(t.y) / 65535 * bounds.height)
+        enqueue(t, p, muteGeneration: mute.generation,
+                streamGeneration: expectedGeneration, isActive: isActive)
+    }
+
+    /// Synchronously publishes the active stream/display generation. Any TOUCH already queued
+    /// with an older generation is dropped when it runs, even though it was enqueued before this
+    /// call (the check reads the live value under `streamGenerationLock`).
+    func syncStreamGeneration(_ generation: UInt64) {
+        streamGenerationLock.lock()
+        streamGeneration = generation
+        streamGenerationLock.unlock()
+    }
+
+    /// Invalidates all TOUCH events queued for the current stream generation.
+    func bumpStreamGeneration() {
+        streamGenerationLock.lock()
+        streamGeneration &+= 1
+        streamGenerationLock.unlock()
+    }
+
+    var currentStreamGeneration: UInt64 {
+        streamGenerationLock.lock(); defer { streamGenerationLock.unlock() }
+        return streamGeneration
     }
 
     private func enqueue(_ t: Touch, _ p: CGPoint, muteGeneration enqueuedGeneration: UInt64,
+                         streamGeneration expectedGeneration: UInt64? = nil,
                          isActive: (() -> Bool)? = nil) {
         queue.async { [self] in
             // Re-check on the injector queue: a TOUCH read before disconnect but scheduled
             // after it must not pollute a newer connection.
             guard isActive?() ?? true else { return }
+            if let expectedGeneration, expectedGeneration != currentStreamGeneration { return }
 #if DEBUG
             Self.onQueueBeforeMuteCheckForTest?()
 #endif
@@ -207,8 +244,9 @@ final class InputInjector {
     /// Test hook: enqueue a TOUCH as if `handle` had captured `muteGeneration` just before a
     /// layout-change mute began (bypasses the entry check to test queue-level isolation).
     func enqueueForTest(_ t: Touch, point: CGPoint, muteGeneration: UInt64,
-                        isActive: (() -> Bool)? = nil) {
-        enqueue(t, point, muteGeneration: muteGeneration, isActive: isActive)
+                        streamGeneration: UInt64? = nil, isActive: (() -> Bool)? = nil) {
+        enqueue(t, point, muteGeneration: muteGeneration,
+                streamGeneration: streamGeneration, isActive: isActive)
     }
 
     static func muteGenerationForTest() -> UInt64 {

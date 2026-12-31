@@ -145,8 +145,8 @@ V1 正式基线为 v3 且 `capabilities & 1 != 0`，Host 关闭视频光标并�
 **尚未验证 / 待重测：**
 
 - 鼠标拖影的长时间人工观察、旋转/折叠等 RESIZE 场景、扩展 / 镜像切换与多显示器重排。
-- 已实现源码但待真机全链路验收（M5-007D / M5-010）：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量（自动化基线：Host 89/89、GUI 127/127、Android 85/85，2026-12-31）。仅 OPD2413 上 `push → 删除 Token → ACK → 清理` 单项有记录，重连场景 A–H 与日志无明文 Token 扫描仍待执行。
-- 待实施 V1 项：HEVC→H.264 创建/运行时回退与 Android 解码失败反馈（M5-009）、会话状态机/异常恢复与 Android 最小状态 UI（M5-008）、审计 P1-2/P1-6 有界队列与写超时、P1-3/P1-4 坐标代际、P1-5 Surface 重建光标、P2-1 虚拟屏刷新率 60Hz 硬编码、P2-6 Android 稳态严格校验。详见 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` 与 `DEVELOPMENT_PLAN.md` M5-007D～M5-010。
+- 已实现源码但待真机全链路验收（M5-007D / M5-010）：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量、审计 E.1 有界合并写队列 / 写超时 / TOUCH-RESIZE 代际与统一 bounds（自动化基线：Host 94/94、GUI 127/127、Android 85/85，2026-12-31）。仅 OPD2413 上 `push → 删除 Token → ACK → 清理` 单项有记录，重连场景 A–H、日志无明文 Token 扫描与高负载写队列 / 旋转输入实测仍待执行。
+- 待实施 V1 项：HEVC→H.264 创建/运行时回退与 Android 解码失败反馈（M5-009）、会话状态机/异常恢复与 Android 最小状态 UI（M5-008）、审计 P1-5 Surface 重建光标、P2-1 虚拟屏刷新率 60Hz 硬编码、P2-6 Android 稳态严格校验。详见 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` 与 `DEVELOPMENT_PLAN.md` M5-007D～M5-010。
 - 按 `docs/BUILDING.md` 中的真机验证清单与 V1 平台基线继续确认。
 
 其他限制：

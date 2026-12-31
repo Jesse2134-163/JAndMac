@@ -1,14 +1,14 @@
 # JAndMac 架构说明（V1 基线）
 
-**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `f77cced`）
-**代码基线：** Git `main` 提交 `f77cced`（与 `origin/main` 同步、工作区干净）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 89/89、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 全量验收仍待完成，不得据此宣称 V1 认证已通过平台验收。**
+**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `220be99` + 待提交的审计 E.1 源码修复）
+**代码基线：** Git `main` 提交 `220be99`（文档基线同步已提交；审计 E.1 写路径与代际修复在工作区待提交）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 94/94、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 全量验收仍待完成，不得据此宣称 V1 认证已通过平台验收。**
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **协议细节：** [`docs/PROTOCOL.md`](PROTOCOL.md)
 
 > **阅读说明**
 >
 > - **【现状】**：M5-007B-02 已完成双端协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`。M5-007C 已在 GUI 侧接入 **`GuiAuthSession`** + `HostProcess` 分离 stdout/stderr 管道：`SecRandomCopyBytes` 生成 32 字节 Token、stdin 管道首行交付、`TOKEN_LOADED` ACK 后才发 `DELIVERED`、10s 交付超时、30s TTL、`INVALIDATE` 生命周期、token-free 状态行解析（`AUTH_OK` ≠ `SESSION_ONLINE`，仅 `SESSION_ONLINE` 置 `.running`）与 generation/sessionID/attempt 隔离。M5-007D 已在 Android 侧接入 `SessionTokenFile`（0600 文件读取即删除、仅含 `sessionID` 的 ack）、`AndroidAuthState` + `Connection.kt` AUTH 首发与首条 Host 消息严格校验、`AUTH_RETRY_EXHAUSTED` 内部通知，并在 GUI/Host 侧接入 retry-exhausted 恢复与 stdout 身份标记；OPD2413 真机仅记录 `push → 删除 Token → ACK → 清理` 单项验证。**重连场景 A–H、Android 稳态严格校验（审计 P2-6）与全链路平台验收仍待完成。**
-> - **【V1 目标】**：M0-003 已决策、仍在实施或验收中的要求（M5-007D 真机场景 A–H 与日志 Token 扫描、审计 P1-2/P1-6 有界队列与写超时、P1-3/P1-4 坐标代际、P1-5 Surface 重建光标、P2-1 虚拟屏刷新率、P2-6 Android 稳态严格校验、M5-008 状态机/恢复与 Android 状态 UI、M5-009 编解码回退、M5-010 平台验收）。
+> - **【V1 目标】**：M0-003 已决策、仍在实施或验收中的要求（M5-007D 真机场景 A–H 与日志 Token 扫描、审计 E.1 写队列有界化 / 写超时 / TOUCH-RESIZE 代际与 bounds 统一的真机验证、P1-5 Surface 重建光标、P2-1 虚拟屏刷新率、P2-6 Android 稳态严格校验、M5-008 状态机/恢复与 Android 状态 UI、M5-009 编解码回退、M5-010 平台验收）。
 > - 本文件不替代逐项源码审计（见 [`IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md) 与 [`architecture/CURSOR_INPUT_FPS_AUDIT.md`](architecture/CURSOR_INPUT_FPS_AUDIT.md)），只说明架构、边界、数据流与目标约束。
 
 ---
@@ -318,4 +318,4 @@ Android VideoDecoder:
   - **M5-008**：会话状态机与异常恢复（SCK/虚拟屏/编码器失败传播、代际标识、有界重试、控制队列有界、Android 生命周期与状态 UI、睡眠唤醒实测）。
   - **M5-009**：编解码回退与能力校验（HEVC→H.264 创建/运行时回退、解码失败反馈、目标尺寸/基础能力校验）。
   - **M5-010**：V1 平台基线验收与文档收尾（macOS 26.x Apple Silicon + Android 16 OPD2413 全链路/稳定性/1-4-8 小时记录）。
-- **建议顺序：** 审计 E.1（P1-6 + P1-2 / P1-4）→ M5-007D 真机验收 → M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）。历史依赖关系见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §12。
+- **建议顺序：** M5-007D 真机验收（含审计 E.1 修复的真机复核）→ 审计 E.2（P1-5 + P3-2 / P2-1 / P2-6 + P3-3）→ M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）。历史依赖关系见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §12。

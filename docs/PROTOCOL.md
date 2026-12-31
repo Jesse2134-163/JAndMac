@@ -1,7 +1,7 @@
 # JAndMac 协议规范（V1 线协议基线）
 
-**状态：** V1 线协议规范（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `f77cced`）
-**对应代码基线：** Git `main` 提交 `f77cced`（与 `origin/main` 同步、工作区干净）。M5-007B/C/D 三端源码均已实现 AUTH/ERROR 与严格校验；自动化基线 Host 89/89、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 与全链路验收仍待完成；Android 稳态入站严格校验与 CONFIG 协商解析仍待审计 P2-6；解码失败反馈与 HEVC→H.264 运行时回退待 M5-009。**
+**状态：** V1 线协议规范（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `220be99` + 待提交的审计 E.1 源码修复）
+**对应代码基线：** Git `main` 提交 `220be99`（审计 E.1 写路径与代际修复在工作区待提交）。M5-007B/C/D 三端源码均已实现 AUTH/ERROR 与严格校验；自动化基线 Host 94/94、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 与全链路验收仍待完成；Android 稳态入站严格校验与 CONFIG 协商解析仍待审计 P2-6；解码失败反馈与 HEVC→H.264 运行时回退待 M5-009。**
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
 **M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）
@@ -418,13 +418,13 @@ V1 必须对每条入站消息实施以下校验；任一项不满足即视为�
 
 | 项目 | 当前实现 | V1 目标（本规范） | 处理任务（计划） |
 |---|---|---|---|
-| `AUTH` / `ERROR` 编解码与连接层认证 | **三端源码已实现**（35B AUTH / 4+M ERROR；Host `AuthGate` 强制认证、GUI stdin 交付与 ACK、Android AUTH 首发与 retry-exhausted 通知；Token 生命周期/跨 TCP 失败计数/并发拒绝见 §5.2 / §5.2.1），自动化 301 用例通过 | 认证前无副作用；重连场景 A–H 与日志无明文 Token 扫描通过实机验收 | M5-007D 真机验收 |
+| `AUTH` / `ERROR` 编解码与连接层认证 | **三端源码已实现**（35B AUTH / 4+M ERROR；Host `AuthGate` 强制认证、GUI stdin 交付与 ACK、Android AUTH 首发与 retry-exhausted 通知；Token 生命周期/跨 TCP 失败计数/并发拒绝见 §5.2 / §5.2.1），自动化 306 用例通过 | 认证前无副作用；重连场景 A–H 与日志无明文 Token 扫描通过实机验收 | M5-007D 真机验收 |
 | 严格校验与分帧 | **双端协议层与 Host 连接层已实现**（§7 字段/长度/尾随字节校验、5 字节头与 16 MiB 分帧 + 自动化测试；Android 首条 Host 消息经 `parseHostMessage` 严格校验）；Android 稳态入站仍为手写解析 | §7 全量校验 + 测试向量在 Android 稳态路径生效 | 审计 P2-6 |
 | CONFIG 布局协商 | Android 稳态仍按本地 `VERSION=3` 判断；旧 Host 不兼容 | §3.1：按协商版本/布局；不支持明确拒绝 | 审计 P2-6 |
 | 解码失败反馈 | configure 失败静默；onError 本地重建同一配置 | `ERROR` 反馈 + Host H.264 回退/终止（§8） | M5-009 |
 | HEVC 运行时回退 | 创建失败直接 BYE；运行失败仅请求关键帧 | 有界重建并尝试 H.264（§8） | M5-009 |
 | 编码器/采集/显示器失败 | 见 ARCHITECTURE §8.1，当前多处只记日志 | 检测→停流→清理→通知 GUI/Android；有界重试一次 | M5-008 |
-| 控制消息写队列 | 无界；CURSOR 不合并；client fd 无写超时；断线清理等待 `writeQueue.sync` | 有界/合并，隔离慢客户端与阻塞写 | 审计 P1-2 / P1-6，M5-008 |
+| 控制消息写队列 | 审计 E.1 源码已修：高优先级控制 32 / 低优先级 16 有界 FIFO、CURSOR 单槽合并、FRAME 单槽、client fd `SO_SNDTIMEO=2s`、断线丢弃旧代际待写；真机高负载/背压待验 | 有界/合并，隔离慢客户端与阻塞写；真机验证写延迟与队列堆积 | 实机复核（E.1 源码已修） |
 
 > 计划任务编号对应 `DEVELOPMENT_PLAN.md` 的 M5-007D / M5-008 / M5-009 与 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md`。
 
@@ -434,4 +434,4 @@ V1 必须对每条入站消息实施以下校验；任一项不满足即视为�
 
 - 本文件是 JAndMac **线协议的唯一详细规范**；`SPEC.md §7` 保留需求级摘要并指向本文件；`README.md`、`docs/BUILDING.md` 中的协议段落仅为摘要，与本文冲突时以本文与 `SPEC.md` 为准。
 - 任何协议格式/兼容性变更必须：先更新本文件与测试向量、记录 ADR、同步 `SPEC.md` 与两端实现；不得静默改变线上行为（`AGENTS.md` Rule 8）。
-- 原 `35ae202` 代码注释中的 “Wire protocol v2” 漂移已在 M5-007B-02 修正为 v3；AUTH/ERROR 编解码、严格校验、分帧与测试向量已在 M5-007B/C/D 三端实现并通过 Swift XCTest / Android JUnit4 自动化测试（301 用例），真机全链路验收仍待 M5-007D。
+- 原 `35ae202` 代码注释中的 “Wire protocol v2” 漂移已在 M5-007B-02 修正为 v3；AUTH/ERROR 编解码、严格校验、分帧与测试向量已在 M5-007B/C/D 三端实现并通过 Swift XCTest / Android JUnit4 自动化测试（306 用例），真机全链路验收仍待 M5-007D。

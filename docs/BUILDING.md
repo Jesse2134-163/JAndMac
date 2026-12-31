@@ -78,7 +78,7 @@ cd client-android && source ../scripts/env.sh && ./gradlew --no-daemon :app:test
 ```
 
 > 本机 SwiftPM manifest 编译需要 `--disable-sandbox`（`sandbox_apply: Operation not permitted`）。JUnit4 仅作为 `testImplementation` 依赖，不进入 APK runtime classpath。
-> 2026-12-31 实测基线：Host 89/89、GUI 127/127、Android 85/85，合计 301 用例全通过。
+> 2026-12-31 实测基线：Host 94/94、GUI 127/127、Android 85/85，合计 306 用例全通过。
 
 ### Host 构建细节
 
@@ -261,7 +261,7 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 
 > **历史记录（2026-12-29，OPPO OPD2413，Android 15，3392×2400）：** 已完成核心验证——光标子窗口在两个预设位置像素级对齐并可见、触摸经 `PopupWindow` 正常穿透注入（`input tap` 后 Mac 指针落在注入点）、虚拟屏一次性创建（不再有 set-mode 循环）、停止/退出清理干净。拖影的长时间人工观察、旋转/折叠等场景仍建议按清单复核。该记录的设备为 OPPO / Android 15；与下面当前探测设备（OnePlus / Android 16）不是同一环境，不能混为同一个验证结论。
 >
-> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。截至 `f77cced`，**M5-007B/C/D 三端 AUTH 源码与自动化测试已完成**（Host 89/89、GUI 127/127、Android 85/85，见 §2），OPD2413 真机仅记录 `push → 删除 Token → ACK → 清理` 单项验证；重连场景 A–H、解码失败反馈、H.264 运行时回退、Android 状态 UI 与 60/90/120 FPS 实测仍待后续任务完成，真机全链路验收前不得宣称 V1 认证已通过平台验收。
+> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。截至审计 E.1 修复（`220be99` + 待提交源码修改），**M5-007B/C/D 三端 AUTH 与审计写路径/代际源码及自动化测试已完成**（Host 94/94、GUI 127/127、Android 85/85，见 §2），OPD2413 真机仅记录 `push → 删除 Token → ACK → 清理` 单项验证；重连场景 A–H、解码失败反馈、H.264 运行时回退、Android 状态 UI 与 60/90/120 FPS 实测仍待后续任务完成，真机全链路验收前不得宣称 V1 认证已通过平台验收。
 
 1. **设备连接**：`adb devices` 显示 `device`；GUI 左侧出现机型、Android 版本、分辨率与 DPI。
 2. **首次授权**：点“请求权限”，确认系统设置中 `JAndMac Host` 同时拥有屏幕录制与辅助功能；必要时重开 GUI/重新开始投屏。

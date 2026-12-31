@@ -19,7 +19,20 @@ protocol ServerDelegate: AnyObject {
 /// queue, so a frame is never interleaved with control messages. Frames are accepted one at a
 /// time by the session's gate; `sendFrame` calls its completion only after the bytes have left
 /// (or the write failed).
+/// Writes are bounded (P1-2/P1-6): ERROR/BYE/CONFIG have priority, PONG is bounded FIFO, CURSOR
+/// occupies a single coalescing slot (latest wins), and FRAME occupies a single slot. Each write
+/// uses `SO_SNDTIMEO`, so a stalled peer cannot block control/cursor messages or disconnect cleanup.
 final class Server {
+    /// Ordered by dispatch priority: high-priority control → latest CURSOR → low-priority control → FRAME.
+    private enum WriteItem {
+        case control(Data, highPriority: Bool)
+        case cursor(Data)
+        case frame(Data, (Bool) -> Void)
+    }
+
+    private static let maxHighPriorityControl = 32
+    private static let maxLowPriorityControl = 16
+
     weak var delegate: ServerDelegate?
     private let port: UInt16
     private let timeouts: AuthTimeouts
@@ -33,7 +46,11 @@ final class Server {
     private var authFD: Int32 = -1                 // current auth-slot connection; guarded by lock
     private var authConnectionID: UInt64 = 0       // guarded by lock
     private var rejectOnlyActive = 0               // guarded by lock (max 2 concurrent)
-    private var queuedFrames = 0                   // guarded by lock
+    private var queuedHigh: [Data] = []            // guarded by lock (ERROR/BYE/CONFIG)
+    private var queuedLow: [Data] = []             // guarded by lock (PONG and other control)
+    private var queuedCursor: Data?                // guarded by lock (single latest CURSOR slot)
+    private var queuedFrame: (data: Data, completion: (Bool) -> Void)? // guarded by lock
+    private var writeScheduled = false             // guarded by lock
     private let writeQueue = DispatchQueue(label: "jandmac.socket.write")
     private(set) var boundPort: UInt16 = 0
 
@@ -42,15 +59,19 @@ final class Server {
     /// transitionLock -> AuthGate.lock / lock. Never acquire transitionLock while holding either.
     private let transitionLock = NSLock()
 
-    /// Test-only hooks used to make the auth/invalidate race deterministic.
+    /// Test-only hooks used to make the auth/invalidate and write-queue races deterministic.
     /// - afterAuthDecisionBeforeBind: after AuthGate accepted AUTH, before binding starts.
     /// - afterBindingCheckBeforeInstall: while transitionLock is held, after validation passed
     ///   and before clientFD is installed.
+    /// - beforeWrite: on the write queue before each write attempt (pauses the drain loop).
     var testHookAfterAuthDecisionBeforeBind: (() -> Void)?
     var testHookAfterBindingCheckBeforeInstall: (() -> Void)?
+    var testHookBeforeWrite: (() -> Void)?
 
     // Stats, logged every 5 s (guarded by lock)
     private var sentFrames = 0, sentBytes = 0, drops = 0, cursorMessages = 0
+    private var coalescedCursors = 0, droppedControl = 0, droppedFrames = 0 // cumulative (never reset)
+    private var lastStatsCoalesced = 0, lastStatsControlDrops = 0, lastStatsFrameDrops = 0
     private var statsTimer: DispatchSourceTimer?
     private var authTimer: DispatchSourceTimer?
 
@@ -114,6 +135,7 @@ final class Server {
         if cfd >= 0 { shutdown(cfd, SHUT_RDWR) }
         lock.unlock()
         if cfd >= 0 { delegate?.clientDisconnected(connectionID: cid, tokenGeneration: cgen) }
+        discardPendingWrites()
         transitionLock.unlock()
     }
 
@@ -156,29 +178,40 @@ final class Server {
         transitionLock.unlock()
     }
 
-    /// Queues a control message (CONFIG, PONG, BYE, CURSOR). Never dropped.
-    func send(_ data: Data) { enqueue(data) }
+    private static func isHighPriorityControl(_ data: Data) -> Bool {
+        guard let type = data.first else { return false }
+        return type == MsgType.errorToClient.rawValue ||
+               type == MsgType.bye.rawValue ||
+               type == MsgType.config.rawValue
+    }
+
+    /// Queues a control message (CONFIG, PONG, BYE, CURSOR) with bounded priority/coalescing.
+    /// ERROR/BYE/CONFIG are dispatched first; CURSOR uses a single latest-wins slot; PONG is
+    /// bounded FIFO (oldest dropped when full).
+    func send(_ data: Data) {
+        lock.lock()
+        if data.first == MsgType.cursor.rawValue {
+            enqueueWriteLocked(.cursor(data))
+        } else {
+            enqueueWriteLocked(.control(data, highPriority: Self.isHighPriorityControl(data)))
+        }
+        lock.unlock()
+    }
 
     /// Queues one video FRAME. Completion runs on the write queue after the write attempt.
+    /// FrameGate allows at most one in-flight frame; if a frame is ever displaced, its completion
+    /// is called with `false` so the gate can release.
     func sendFrame(_ data: Data, keyframe: Bool, completion: @escaping (Bool) -> Void) {
         lock.lock()
-        queuedFrames += 1
-        lock.unlock()
-        writeQueue.async { [self] in
-            lock.lock(); let fd = clientFD; lock.unlock()
-            var ok = false
-            if fd >= 0 {
-                ok = writeAll(fd, data)
-                if !ok { shutdown(fd, SHUT_RDWR) }
-            }
-            lock.lock()
-            queuedFrames -= 1
-            sentFrames += 1
-            sentBytes += data.count
-            if !ok { drops += 1 }
-            lock.unlock()
-            completion(ok)
+        var displaced: ((Bool) -> Void)?
+        if let old = queuedFrame {
+            displaced = old.completion
+            droppedFrames += 1
         }
+        queuedFrame = (data, completion)
+        scheduleWriteLocked()
+        lock.unlock()
+        displaced?(false)
     }
 
     /// Waits until queued writes are flushed (used before exit so BYE gets out).
@@ -190,16 +223,117 @@ final class Server {
         if fd >= 0 { shutdown(fd, SHUT_RDWR) }
     }
 
-    private func enqueue(_ data: Data) {
-        writeQueue.async { [self] in
-            lock.lock(); let fd = clientFD; lock.unlock()
-            if fd >= 0 && !writeAll(fd, data) { shutdown(fd, SHUT_RDWR) }
-            lock.lock()
-            sentBytes += data.count
-            // Cursor traffic is frequent; count it just for observability.
-            if data.first == MsgType.cursor.rawValue { cursorMessages += 1 }
-            lock.unlock()
+    // MARK: Bounded write scheduling (all pending state guarded by `lock`)
+
+    private func scheduleWriteLocked() {
+        guard !writeScheduled else { return }
+        writeScheduled = true
+        writeQueue.async { [weak self] in self?.drainWrites() }
+    }
+
+    /// Caller must hold `lock`.
+    private func enqueueWriteLocked(_ item: WriteItem) {
+        switch item {
+        case .control(let data, let highPriority):
+            let limit = highPriority ? Self.maxHighPriorityControl : Self.maxLowPriorityControl
+            if highPriority {
+                if queuedHigh.count >= limit { queuedHigh.removeFirst(); droppedControl += 1 }
+                queuedHigh.append(data)
+            } else {
+                if queuedLow.count >= limit { queuedLow.removeFirst(); droppedControl += 1 }
+                queuedLow.append(data)
+            }
+        case .cursor(let data):
+            if queuedCursor != nil { coalescedCursors += 1 }
+            queuedCursor = data
+        case .frame(let data, let completion):
+            queuedFrame = (data, completion)
         }
+        scheduleWriteLocked()
+    }
+
+    /// Caller must hold `lock`.
+    private func popNextWriteLocked() -> WriteItem? {
+        if !queuedHigh.isEmpty { return .control(queuedHigh.removeFirst(), highPriority: true) }
+        if let cursor = queuedCursor { queuedCursor = nil; return .cursor(cursor) }
+        if !queuedLow.isEmpty { return .control(queuedLow.removeFirst(), highPriority: false) }
+        if let frame = queuedFrame { queuedFrame = nil; return .frame(frame.data, frame.completion) }
+        return nil
+    }
+
+    /// Caller must hold `lock`. Used when detaching a connection so no old-generation bytes are
+    /// written to a replacement clientFD.
+    private func takePendingWritesLocked() -> [WriteItem] {
+        var items: [WriteItem] = queuedHigh.map { .control($0, highPriority: true) }
+        queuedHigh.removeAll()
+        if let cursor = queuedCursor { items.append(.cursor(cursor)); queuedCursor = nil }
+        items += queuedLow.map { .control($0, highPriority: false) }
+        queuedLow.removeAll()
+        if let frame = queuedFrame {
+            items.append(.frame(frame.data, frame.completion))
+            queuedFrame = nil
+        }
+        return items
+    }
+
+    /// Drops all pending writes for a detached connection; frame completions run outside `lock`.
+    private func discardPendingWrites() {
+        lock.lock()
+        let pending = takePendingWritesLocked()
+        lock.unlock()
+        for item in pending {
+            if case .frame(_, let completion) = item { completion(false) }
+        }
+    }
+
+    private func drainWrites() {
+        while true {
+            lock.lock()
+            guard let item = popNextWriteLocked() else {
+                writeScheduled = false
+                lock.unlock()
+                return
+            }
+            let fd = clientFD
+            lock.unlock()
+            testHookBeforeWrite?()
+
+            switch item {
+            case .control(let data, _):
+                let ok = fd >= 0 && writeAll(fd, data)
+                if !ok { closeClientOnWriteFailure(fd) }
+                lock.lock()
+                sentBytes += data.count
+                if !ok { drops += 1 }
+                lock.unlock()
+            case .cursor(let data):
+                let ok = fd >= 0 && writeAll(fd, data)
+                if !ok { closeClientOnWriteFailure(fd) }
+                lock.lock()
+                sentBytes += data.count
+                cursorMessages += 1
+                if !ok { drops += 1 }
+                lock.unlock()
+            case .frame(let data, let completion):
+                let ok = fd >= 0 && writeAll(fd, data)
+                if !ok { closeClientOnWriteFailure(fd) }
+                lock.lock()
+                sentFrames += 1
+                sentBytes += data.count
+                if !ok { drops += 1 }
+                lock.unlock()
+                completion(ok)
+            }
+        }
+    }
+
+    /// Shutdown only: `close()` stays with the owning thread. Checked under `lock` so a failed
+    /// write for an already-detached fd can never tear down a newer connection.
+    private func closeClientOnWriteFailure(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        lock.lock()
+        if clientFD == fd { shutdown(fd, SHUT_RDWR) }
+        lock.unlock()
     }
 
     // MARK: Accept / auth / reject
@@ -217,6 +351,8 @@ final class Server {
             var on: Int32 = 1
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            var sndTimeout = timeval(tv_sec: Config.writeTimeoutSeconds, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
             transitionLock.lock()
             let decision = gate.acceptConnection(now: clock())
@@ -408,6 +544,7 @@ final class Server {
         lock.unlock()
         if staleFD >= 0 { shutdown(staleFD, SHUT_RDWR) }
         writeQueue.sync {}
+        discardPendingWrites() // no old-generation bytes may be written to the replacement fd
         if staleFD >= 0 {
             delegate?.clientDisconnected(connectionID: staleID, tokenGeneration: staleGeneration)
         }
@@ -415,10 +552,11 @@ final class Server {
         clientFD = fd
         clientConnectionID = connectionID
         clientTokenGeneration = tokenGeneration
-        queuedFrames = 0
         lock.unlock()
         var timeout = timeval(tv_sec: Config.linkTimeoutSeconds, tv_usec: 0) // silent 3 s → dead link
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var sndTimeout = timeval(tv_sec: Config.writeTimeoutSeconds, tv_usec: 0) // bounded send
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
         Log.info("phone authenticated (connection \(connectionID))")
         delegate?.clientAuthenticated(connectionID: connectionID, tokenGeneration: tokenGeneration)
         drainPendingConnectionsLocked()
@@ -471,7 +609,10 @@ final class Server {
             shutdown(cfd, SHUT_RDWR)
         }
         lock.unlock()
-        if cfd >= 0 { delegate?.clientDisconnected(connectionID: id, tokenGeneration: cgen) }
+        if cfd >= 0 {
+            discardPendingWrites()
+            delegate?.clientDisconnected(connectionID: id, tokenGeneration: cgen)
+        }
     }
 
     // MARK: Authenticated reader
@@ -522,6 +663,7 @@ final class Server {
         lock.unlock()
         transitionLock.unlock()
         writeQueue.sync {} // let in-flight writes finish before the fd number can be reused
+        discardPendingWrites() // pending frames/cursors belong to the closed connection
         shutdown(fd, SHUT_RDWR)
         close(fd)
         if effect == .boundInvalidated {
@@ -574,17 +716,46 @@ final class Server {
         t.setEventHandler { [weak self] in
             guard let self else { return }
             lock.lock()
-            let (frames, bytes, dropped, cursors) = (sentFrames, sentBytes, drops, cursorMessages)
+            let frames = sentFrames, bytes = sentBytes, dropped = drops, cursors = cursorMessages
+            let coalesced = coalescedCursors - lastStatsCoalesced
+            let controlDrops = droppedControl - lastStatsControlDrops
+            let frameDrops = droppedFrames - lastStatsFrameDrops
+            lastStatsCoalesced = coalescedCursors
+            lastStatsControlDrops = droppedControl
+            lastStatsFrameDrops = droppedFrames
             sentFrames = 0; sentBytes = 0; drops = 0; cursorMessages = 0
             let connected = clientFD >= 0
+            let backlog = queuedHigh.count + queuedLow.count +
+                          (queuedCursor != nil ? 1 : 0) + (queuedFrame != nil ? 1 : 0)
             lock.unlock()
             guard connected else { return }
             let avgKB = frames > 0 ? Double(bytes) / Double(frames) / 1024 : 0
             // Round-trip time is measured and logged on the phone (PING/PONG carry its clock).
-            Log.info(String(format: "stats: %.1f fps sent, avg frame %.1f KB, %.1f Mbit/s, %d write failures, cursor msgs/s %d",
-                            Double(frames) / 5, avgKB, Double(bytes) * 8 / 5 / 1_000_000, dropped, cursors / 5))
+            Log.info(String(format: "stats: %.1f fps sent, avg frame %.1f KB, %.1f Mbit/s, %d write failures, cursor msgs/s %d, cursor coalesced/s %d, control drops/s %d, frame drops/s %d, write backlog %d",
+                            Double(frames) / 5, avgKB, Double(bytes) * 8 / 5 / 1_000_000,
+                            dropped, cursors / 5, coalesced / 5, controlDrops / 5, frameDrops / 5, backlog))
         }
         t.resume()
         statsTimer = t
     }
+
+#if DEBUG
+    /// Read-only observers for deterministic write-queue tests.
+    func writeQueueStatsForTest() -> (coalescedCursors: Int, droppedControl: Int, droppedFrames: Int,
+                                      queuedHigh: Int, queuedLow: Int,
+                                      hasPendingCursor: Bool, hasPendingFrame: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (coalescedCursors, droppedControl, droppedFrames,
+                queuedHigh.count, queuedLow.count, queuedCursor != nil, queuedFrame != nil)
+    }
+
+    func clientSendTimeoutSecondsForTest() -> Double? {
+        lock.lock(); let fd = clientFD; lock.unlock()
+        guard fd >= 0 else { return nil }
+        var tv = timeval()
+        var len = socklen_t(MemoryLayout<timeval>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0 else { return nil }
+        return Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000
+    }
+#endif
 }

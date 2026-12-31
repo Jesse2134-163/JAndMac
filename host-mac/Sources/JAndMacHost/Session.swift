@@ -94,7 +94,9 @@ final class Session: ServerDelegate {
     private let queue = DispatchQueue(label: "jandmac.session")
     private var encoder: Encoder?
     private var gate: FrameGate?
-    private var streamGeneration = 0
+    private var streamGeneration: UInt64 = 0
+    /// Bounds snapshot shared by CURSOR/TOUCH/CONFIG for the active stream (queue-guarded).
+    private var activeDisplayBounds: CGRect = .zero
     private var protocolVersion = 1
     private var cursorOverlaySupported = false
     private var keyframeRequests = 0
@@ -149,6 +151,8 @@ final class Session: ServerDelegate {
     /// completed session work without touching the display/encoder stack.
     func setInjectorForTest(_ injector: InputInjector?) { queue.sync { self.injector = injector } }
     func stopStreamForTest() { queue.sync { stopStream() } }
+    func setActiveDisplayBoundsForTest(_ bounds: CGRect) { queue.sync { activeDisplayBounds = bounds } }
+    var streamGenerationForTest: UInt64 { queue.sync { streamGeneration } }
 #endif
 
     // MARK: Token control (stdin pipe, forwarded to Server/AuthGate)
@@ -241,8 +245,15 @@ final class Session: ServerDelegate {
     func received(_ message: Incoming, connectionID: UInt64) {
         guard isActiveConnection(connectionID) else { return }
         switch message {
-        case .touch(let t): if display.displayID != 0 {
-            injector?.handle(t, displayID: display.displayID) { [weak self] in
+        // Serialize TOUCH with HELLO/RESIZE on `queue` and bind it to the stream generation and
+        // bounds snapshot in effect at dispatch time (P1-4). A TOUCH racing a RESIZE either runs
+        // before stopStream()/cancelAll() under the old bounds, or carries the new generation.
+        case .touch(let t): queue.async { [self] in
+            guard isActiveConnection(connectionID), connected,
+                  activeDisplayBounds.width > 0, activeDisplayBounds.height > 0 else { return }
+            let bounds = activeDisplayBounds
+            let generation = streamGeneration
+            injector?.handle(t, bounds: bounds, streamGeneration: generation) { [weak self] in
                 self?.isActiveConnection(connectionID) ?? false
             }
         }
@@ -357,11 +368,13 @@ final class Session: ServerDelegate {
         let displayBounds = config.mirror || display.displayID == 0
             ? CGDisplayBounds(CGMainDisplayID())
             : CGDisplayBounds(display.displayID)
+        activeDisplayBounds = displayBounds
         let streamPtW = Int(displayBounds.width.rounded()), streamPtH = Int(displayBounds.height.rounded())
         guard let enc = Encoder(codec: codec, width: w, height: h, fps: fps, bitrateMbps: config.bitrateMbps) else {
             return fatal("cannot create \(codec.rawValue) encoder")
         }
         streamGeneration &+= 1
+        injector?.syncStreamGeneration(streamGeneration)
         let generation = streamGeneration
         let hevc = codec == .hevc
         let streamCodec = codec
@@ -419,7 +432,7 @@ final class Session: ServerDelegate {
         }
         if useCursorOverlay {
             cursorTracker.luminanceProvider = { [capturer] nx, ny in capturer.luminance(nx: nx, ny: ny) }
-            cursorTracker.start(displayID: displayID) { [weak self] state in
+            cursorTracker.start(bounds: displayBounds) { [weak self] state in
                 self?.server.send(cursorMessage(state))
             }
         }
@@ -443,6 +456,9 @@ final class Session: ServerDelegate {
 
     private func stopStream() {
         streamGeneration &+= 1
+        activeDisplayBounds = .zero
+        // Invalidate TOUCH events already queued on the injector for the old display generation.
+        injector?.syncStreamGeneration(streamGeneration)
         // Unwind any in-flight gesture before tearing down capture/display. Called on every
         // disconnect (including read timeout) via clientDisconnected, as well as RESIZE and
         // shutdown. `cancelAll` is idempotent, so overlapping cleanup has no side effects.

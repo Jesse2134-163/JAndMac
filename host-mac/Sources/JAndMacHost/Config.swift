@@ -25,6 +25,9 @@ struct Config {
     // Tuning constants (not CLI options)
     static let reconnectGraceSeconds = 10.0
     static let linkTimeoutSeconds = 3
+    /// Bounded SO_SNDTIMEO for the authenticated client fd (P1-6): a stalled peer must not
+    /// block the shared write path indefinitely.
+    static let writeTimeoutSeconds = 2
     static let maxMessageBytes = 16 * 1024 * 1024
     static let longPressMs = 500
     static let tapSlopPoints = 10.0

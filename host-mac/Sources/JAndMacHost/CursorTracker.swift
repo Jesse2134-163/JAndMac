@@ -15,17 +15,18 @@ final class CursorTracker {
 
     private let queue = DispatchQueue(label: "jandmac.cursor", qos: .userInteractive)
     private var timer: DispatchSourceTimer?
-    private var displayID: CGDirectDisplayID = 0
+    /// Exact bounds snapshot shared with CONFIG and TOUCH (single normalization baseline).
+    private var bounds: CGRect = .zero
     private var last: CursorState?
     private var onChange: ((CursorState) -> Void)?
     private var lightShape = false
     private var pollCount = 0
 
-    func start(displayID: CGDirectDisplayID, onChange: @escaping (CursorState) -> Void) {
+    func start(bounds: CGRect, onChange: @escaping (CursorState) -> Void) {
         queue.async { [self] in
             timer?.cancel()
             timer = nil
-            self.displayID = displayID
+            self.bounds = bounds
             self.onChange = onChange
             last = nil
             let t = DispatchSource.makeTimerSource(queue: queue)
@@ -40,7 +41,7 @@ final class CursorTracker {
         queue.async { [self] in
             timer?.cancel()
             timer = nil
-            displayID = 0
+            bounds = .zero
             last = nil
             onChange = nil
             luminanceProvider = nil
@@ -49,8 +50,7 @@ final class CursorTracker {
     }
 
     private func poll() {
-        guard displayID != 0, let change = onChange else { return }
-        let bounds = CGDisplayBounds(displayID)
+        guard let change = onChange else { return }
         guard bounds.width > 0, bounds.height > 0 else { return }
         let location = CGEvent(source: nil)?.location ?? CGPoint(x: -1_000_000, y: -1_000_000)
         let inside = location.x >= bounds.minX && location.x < bounds.maxX &&

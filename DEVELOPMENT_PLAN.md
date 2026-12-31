@@ -43,16 +43,16 @@ The project will not attempt to implement every planned feature in the first rel
 
 Each task must produce a verifiable result.
 
-## 1.3 Current Baseline and Status (2026-12-31, Git `main` `f77cced`)
+## 1.3 Current Baseline and Status (2026-12-31, Git `main` `220be99` + pending audit E.1 fixes)
 
-- The repository originated from the `35ae202` functioning prototype (roughly late-M4 / M5 prototype) and is now at `f77cced` with M5-007 implementation and cursor/input/FPS fixes; do not restart from zero or re-port MacExtend. `f77cced` is synced with `origin/main` with a clean working tree; automated test baseline: Host 89/89, GUI 127/127, Android 85/85 (301 tests, all passing).
+- The repository originated from the `35ae202` functioning prototype (roughly late-M4 / M5 prototype) and is now at `220be99` with M5-007 implementation, P0-1/P1-1 fixes and document baseline synchronization; the audit E.1 write-path/generation fixes are present in the working tree pending commit. Do not restart from zero or re-port MacExtend. Automated test baseline: Host 94/94, GUI 127/127, Android 85/85 (306 tests, all passing).
 - **M0-001** (reference analysis): DONE — `docs/REFERENCE_ANALYSIS.md`, `docs/IMPLEMENTATION_GAP_REPORT.md` (dated snapshots).
 - **M0-002** (original MacExtend runtime test): **WAIVED / EXEMPT** by the project owner; it is no longer a blocking condition for subsequent JAndMac development.
 - **M0-003** (technical direction review / architecture confirmation): DONE — `docs/M0-003-TECHNICAL-REVIEW.md` (dated `35ae202` snapshot); decisions recorded in `docs/adr/0001-v1-technical-baseline.md`; architecture and SPEC updates delivered under M0-004.
-- **M0-004** (documentation synchronization): DONE as baseline documentation; live status markers in `AGENTS.md`, `DEVELOPMENT_PLAN.md`, `SPEC.md`, `README.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/BUILDING.md`, `docs/PROTOCOL-TEST-VECTORS.md` are kept aligned with `f77cced`. Dated review/audit documents retain their historical baselines.
+- **M0-004** (documentation synchronization): DONE as baseline documentation; live status markers in `AGENTS.md`, `DEVELOPMENT_PLAN.md`, `SPEC.md`, `README.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/BUILDING.md`, `docs/PROTOCOL-TEST-VECTORS.md` are kept aligned with the current implementation. Dated review/audit documents retain their historical baselines.
 - **M5-007A** (protocol implementation design freeze): DONE as design and implemented by M5-007B/C/D source commits (`4a9732a` → `1002ccd`). Deliverable `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` (dated design snapshot); freezes AUTH state machines, Token lifecycle/failure/timeout/TTL, secure delivery with confirmation, reconnect scenarios A–H, ERROR rules, pre-auth side-effect isolation and test matrix. Open decisions Q2/Q3 still require owner decision / physical-device evidence.
 - **M5-007B/C/D source implementation**: DONE in code (v3 AUTH/ERROR codecs + strict validation, Host `AuthGate`, GUI Token delivery/ACK/status, Android token file + AUTH-first handshake + retry-exhausted notice, Host stdout identity markers). **M5-007D physical-device acceptance (scenarios A–H, O1–O11/T-01–T-25 on OPD2413) is NOT DONE**; only the `push → delete Token → ACK → cleanup` path has a recorded OPD2413 check. Do not claim V1 authentication release readiness before full device acceptance.
-- **Cursor/input/FPS architecture audit** (`docs/architecture/CURSOR_INPUT_FPS_AUDIT.md`, `b14ff36`): DONE; P0-1 and P1-1 fixed and committed (`f679634`, `1732c24`, `6711af0`, `b3a377d`, `f77cced`). Remaining audit items: P1-2/P1-6, P1-3, P1-4, P1-5, P2-1..P2-6, P3-2/P3-3 (P3-1 is resolved by this status synchronization).
+- **Cursor/input/FPS architecture audit** (`docs/architecture/CURSOR_INPUT_FPS_AUDIT.md`, `b14ff36`): DONE; P0-1 and P1-1 fixed and committed (`f679634`, `1732c24`, `6711af0`, `b3a377d`, `f77cced`); audit E.1 (P1-2/P1-6 bounded coalescing write queue + `SO_SNDTIMEO`, P1-4 TOUCH/RESIZE generation serialization, and P1-3 CURSOR/TOUCH/CONFIG bounds unification) fixed in source pending commit. Remaining audit items: P1-5, P2-1..P2-6, P3-2/P3-3 (P3-1 was resolved by the prior status synchronization); all fixed items still require physical-device verification.
 - The original implementation milestones M1–M5 are **not retroactively marked DONE** here. Verification gaps, per-item status, and known issues are documented in `docs/IMPLEMENTATION_GAP_REPORT.md` and `docs/M0-003-TECHNICAL-REVIEW.md`. Remaining V1 hardening work is planned as M5-007D acceptance and M5-008 through M5-010 below.
 - Wi-Fi / `Transport` abstraction / `QUALITY` remain **M6 / V1.5**; stylus / keyboard / clipboard / multi-device remain **M7 / V2+**.
 
@@ -1204,12 +1204,12 @@ Stop and wait for user approval.
 
 # 13. Next Execution Task
 
-Historical tasks M0-001/M0-003/M0-004 are complete; M0-002 is waived; M5-007A/B/C and M5-007D source implementation are complete at `f77cced`, with live documentation status aligned to that baseline. P0-1 and P1-1 from the cursor/input/FPS audit are fixed.
+Historical tasks M0-001/M0-003/M0-004 are complete; M0-002 is waived; M5-007A/B/C and M5-007D source implementation are complete at `220be99`, with live documentation status aligned to that baseline. P0-1, P1-1 and audit E.1 (P1-2/P1-4/P1-6 plus P1-3 bounds unification) are fixed in source pending commit; physical-device verification remains outstanding.
 
 Recommended next tasks, in order (each requires separate user authorization; do not start automatically):
 
-1. **Audit E.1 — P1-6 + P1-2 / P1-4**: bound and coalesce the Host `Server` write queue (single latest CURSOR slot, priority for ERROR/BYE/CONFIG), add client fd write timeout, and serialize TOUCH with RESIZE/display generation. Keep the V3 5-byte header and single TCP connection.
-2. **M5-007D physical-device acceptance**: execute reconnect scenarios A–H, O1–O11 / T-01–T-25 on the OPD2413 baseline, scan logs for plaintext tokens, and decide open Q2/Q3 before claiming V1 authentication readiness.
+1. **M5-007D physical-device acceptance and audit E.1 device verification**: execute reconnect scenarios A–H, O1–O11 / T-01–T-25 on the OPD2413 baseline, scan logs for plaintext tokens, decide open Q2/Q3, and confirm write-queue backlog / cursor coalescing / RESIZE-touch behavior on hardware before claiming V1 authentication readiness.
+2. **Audit E.2 source fixes**: P1-5 + P3-2 (Surface rebuild cursor resend and PopupWindow dismiss), P2-1 (virtual display refreshRate follows negotiated fps), P2-6 + P3-3 (Android steady-state strict `parseHostMessage` and coordinate normalization single source).
 3. **M5-008 / M5-009 / M5-010**: session state/recovery and Android status UI, codec fallback/feedback, then final V1 baseline acceptance including 1/4/8-hour stability and 60/90/120 FPS measurements.
 
 Before starting any of these, read `AGENTS.md`, `SPEC.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL-TEST-VECTORS.md`, `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` and the relevant scope above; inspect the corresponding Swift/Kotlin sources.
