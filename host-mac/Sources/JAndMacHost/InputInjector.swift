@@ -42,10 +42,15 @@ final class InputInjector {
         suppressionLock.unlock()
     }
 
+    /// Must be called with `suppressionLock` held.
+    private static var currentMuteStateLocked: (muted: Bool, generation: UInt64) {
+        (DispatchTime.now() < suppressionDeadline, muteGeneration)
+    }
+
     private static var currentMuteState: (muted: Bool, generation: UInt64) {
         suppressionLock.lock()
         defer { suppressionLock.unlock() }
-        return (DispatchTime.now() < suppressionDeadline, muteGeneration)
+        return currentMuteStateLocked
     }
 
     /// Returns nil when Accessibility isn't granted (the host then runs view-only).
@@ -88,16 +93,29 @@ final class InputInjector {
     private func enqueue(_ t: Touch, _ p: CGPoint, muteGeneration enqueuedGeneration: UInt64,
                          isActive: (() -> Bool)? = nil) {
         queue.async { [self] in
-            let mute = Self.currentMuteState
-            // A layout-change mute may begin after `handle` passed its entry check: drop that
-            // TOUCH here so no pre-mute gesture can be (re-)established after cleanup.
-            guard mute.generation == enqueuedGeneration, !mute.muted else { return }
-            // Terminate any gesture from the previous generation at the mute boundary on this
-            // queue, even if the layout callback's `cancelAll()` has not reached it yet.
-            if cleanedMuteGeneration != mute.generation { cancelAllOnQueue() }
             // Re-check on the injector queue: a TOUCH read before disconnect but scheduled
             // after it must not pollute a newer connection.
             guard isActive?() ?? true else { return }
+#if DEBUG
+            Self.onQueueBeforeMuteCheckForTest?()
+#endif
+            // Linearization boundary with `muteAfterLayoutChange()`: holding `suppressionLock`
+            // across the generation check, boundary cleanup and `process` makes them atomic
+            // relative to the mute state update. A TOUCH either completes entirely before the
+            // mute begins (and thus before the mute's cleanup), or sees the new generation and
+            // is dropped; no old TOUCH can call `process` after mute starts.
+            Self.suppressionLock.lock()
+            defer { Self.suppressionLock.unlock() }
+            let mute = Self.currentMuteStateLocked
+            guard mute.generation == enqueuedGeneration, !mute.muted else { return }
+            // Terminate any gesture from the previous generation at the mute boundary on this
+            // queue, even if the layout callback's `cancelAll()` has not reached it yet.
+            if cleanedMuteGeneration != mute.generation {
+                cancelAllOnQueue(muteGeneration: mute.generation)
+            }
+#if DEBUG
+            Self.onQueueBeforeProcessForTest?()
+#endif
             process(action: t.action, count: t.pointerCount, p)
         }
     }
@@ -115,7 +133,12 @@ final class InputInjector {
     }
 
     private func cancelAllOnQueue() {
-        cleanedMuteGeneration = Self.currentMuteState.generation
+        cancelAllOnQueue(muteGeneration: Self.currentMuteState.generation)
+    }
+
+    /// Used both by `cancelAll()` and by the `suppressionLock`-protected mute boundary.
+    /// Must not acquire `suppressionLock` itself (the boundary caller already holds it).
+    private func cancelAllOnQueue(muteGeneration generation: UInt64) {
         longPressToken += 1 // invalidates long-press callbacks scheduled before cleanup
         let point = lastPoint
         for button in pressedButtons.sorted(by: { $0.rawValue < $1.rawValue }) {
@@ -138,9 +161,16 @@ final class InputInjector {
         lastTapPoint = .zero
         clickCount = 1
         scrollRemainder = (0, 0)
+        // Only mark this generation cleaned after the cleanup body has actually run.
+        cleanedMuteGeneration = generation
     }
 
 #if DEBUG
+    /// Deterministic barriers for race tests, invoked on `queue`.
+    static var onQueueBeforeMuteCheckForTest: (() -> Void)?
+    /// Invoked while `suppressionLock` is held, after the generation check and before `process`.
+    static var onQueueBeforeProcessForTest: (() -> Void)?
+
     struct Snapshot {
         let state: State
         let pressedButtons: Set<CGMouseButton>

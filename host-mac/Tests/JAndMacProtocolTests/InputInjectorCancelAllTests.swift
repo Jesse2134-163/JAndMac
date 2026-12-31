@@ -79,6 +79,13 @@ final class InputInjectorCancelAllTests: XCTestCase {
         InputInjector.clearMuteForTest()
     }
 
+    override func tearDown() {
+        InputInjector.onQueueBeforeMuteCheckForTest = nil
+        InputInjector.onQueueBeforeProcessForTest = nil
+        InputInjector.clearMuteForTest()
+        super.tearDown()
+    }
+
     private func makeInjector() -> (InputInjector, Sink) {
         let sink = Sink()
         guard let injector = InputInjector(longPressDelayMs: longPressDelayMs,
@@ -431,6 +438,90 @@ final class InputInjectorCancelAllTests: XCTestCase {
         XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
         XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
         XCTAssertEqual(gate.downCount, 1)
+    }
+
+    // MARK: - P1-1: mute / TOUCH linearization race
+
+    /// Mute wins the lock boundary: a pre-mute TOUCH already sitting in the injector queue
+    /// must not reach `process` once the new mute generation is installed.
+    func testMuteWinsRacePreMuteTouchIsDroppedBeforeProcess() {
+        let (inj, sink) = makeInjector()
+        startDrag(inj)
+        let oldGeneration = InputInjector.muteGenerationForTest()
+        sink.clear()
+
+        let pauseEntered = DispatchSemaphore(value: 0)
+        let pauseProceed = DispatchSemaphore(value: 0)
+        InputInjector.onQueueBeforeMuteCheckForTest = {
+            pauseEntered.signal()
+            _ = pauseProceed.wait(timeout: .now() + 2)
+        }
+        inj.enqueueForTest(touch(1, p1), point: p1, muteGeneration: oldGeneration)
+        XCTAssertEqual(pauseEntered.wait(timeout: .now() + 2), .success) // TOUCH paused at the boundary
+
+        // Mute can start while the TOUCH is paused before acquiring `suppressionLock`.
+        InputInjector.muteAfterLayoutChange()
+        let cleanupDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            inj.cancelAll()
+            cleanupDone.signal()
+        }
+        pauseProceed.signal()
+        XCTAssertEqual(cleanupDone.wait(timeout: .now() + 2), .success)
+        InputInjector.onQueueBeforeMuteCheckForTest = nil
+
+        // Only the cleanup's paired MouseUp; the stale MOVE never called `process`.
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+
+        InputInjector.clearMuteForTest()
+        send(inj, 0, p0)
+        send(inj, 1, p1)
+        send(inj, 2, p1)
+        XCTAssertEqual(sink.events.dropFirst().map(\.type),
+                       [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp])
+    }
+
+    /// TOUCH wins the lock boundary: once its generation check passed, the mute cannot be
+    /// installed until `process` finishes, so the TOUCH completes strictly before cleanup and
+    /// no old TOUCH executes after mute begins.
+    func testTouchWinsRaceCompletesBeforeMuteAndCleanup() {
+        let (inj, sink) = makeInjector()
+        startDrag(inj)
+        let oldGeneration = InputInjector.muteGenerationForTest()
+        sink.clear()
+
+        let pauseEntered = DispatchSemaphore(value: 0)
+        let pauseProceed = DispatchSemaphore(value: 0)
+        InputInjector.onQueueBeforeProcessForTest = {
+            pauseEntered.signal()
+            _ = pauseProceed.wait(timeout: .now() + 2)
+        }
+        let movePoint = CGPoint(x: 170, y: 100)
+        inj.enqueueForTest(touch(1, movePoint), point: movePoint, muteGeneration: oldGeneration)
+        XCTAssertEqual(pauseEntered.wait(timeout: .now() + 2), .success) // check passed, `suppressionLock` held
+
+        let muteDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            InputInjector.muteAfterLayoutChange()
+            inj.cancelAll()
+            muteDone.signal()
+        }
+        pauseProceed.signal()
+        XCTAssertEqual(muteDone.wait(timeout: .now() + 2), .success)
+        InputInjector.onQueueBeforeProcessForTest = nil
+
+        // The old MOVE finished before the mute bump and cleanup; cleanup then closed the button.
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+
+        InputInjector.clearMuteForTest()
+        send(inj, 0, p0)
+        XCTAssertEqual(inj.testSnapshot.state, .pending)
+        send(inj, 2, p0)
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
     }
 
     // MARK: - Session lifecycle integration
