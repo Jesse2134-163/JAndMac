@@ -136,6 +136,13 @@ final class Session: ServerDelegate {
     var hasEncoder: Bool { encoder != nil }
     var tokenFailureCount: Int { server.tokenFailureCount }
 
+#if DEBUG
+    /// Test helpers for lifecycle cleanup; synchronize on `queue` so test assertions observe
+    /// completed session work without touching the display/encoder stack.
+    func setInjectorForTest(_ injector: InputInjector?) { queue.sync { self.injector = injector } }
+    func stopStreamForTest() { queue.sync { stopStream() } }
+#endif
+
     // MARK: Token control (stdin pipe, forwarded to Server/AuthGate)
 
     @discardableResult
@@ -191,7 +198,7 @@ final class Session: ServerDelegate {
             // Delayed queue work logs the identity captured for the closed connection, never the
             // currently loaded Token generation.
             statusLog("SESSION_DISCONNECTED gen=\(tokenGeneration) conn=\(connectionID)")
-            stopStream()
+            stopStream() // also calls injector.cancelAll(), releasing any held mouse button
             statusLog("SESSION_STOPPED gen=\(tokenGeneration) conn=\(connectionID)")
             let work = DispatchWorkItem { [self] in
                 guard !connected else { return }
@@ -226,7 +233,11 @@ final class Session: ServerDelegate {
     func received(_ message: Incoming, connectionID: UInt64) {
         guard isActiveConnection(connectionID) else { return }
         switch message {
-        case .touch(let t): if display.displayID != 0 { injector?.handle(t, displayID: display.displayID) }
+        case .touch(let t): if display.displayID != 0 {
+            injector?.handle(t, displayID: display.displayID) { [weak self] in
+                self?.isActiveConnection(connectionID) ?? false
+            }
+        }
         case .ping(let t): if isActiveConnection(connectionID) { server.send(pongMessage(t)) }
         case .keyframeRequest:
             queue.async { [self] in
@@ -424,6 +435,10 @@ final class Session: ServerDelegate {
 
     private func stopStream() {
         streamGeneration &+= 1
+        // Unwind any in-flight gesture before tearing down capture/display. Called on every
+        // disconnect (including read timeout) via clientDisconnected, as well as RESIZE and
+        // shutdown. `cancelAll` is idempotent, so overlapping cleanup has no side effects.
+        injector?.cancelAll()
         cursorTracker.stop()
         gate?.clear()
         gate = nil

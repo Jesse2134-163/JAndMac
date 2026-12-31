@@ -6,15 +6,21 @@ import Foundation
 ///   tap → left click · double tap → double click · drag → left drag
 ///   long press (≥500 ms, little movement) → right click · two-finger move → scroll
 final class InputInjector {
-    private enum State { case idle, pending, dragging, scrolling, done }
+    enum State: Equatable { case idle, pending, dragging, scrolling, done }
+    private static let queueKey = DispatchSpecificKey<Void>()
     private let queue = DispatchQueue(label: "jandmac.input")
     private var state = State.idle
     private var downPoint = CGPoint.zero, lastPoint = CGPoint.zero
+    /// Buttons whose MouseDown was posted without a matching MouseUp yet. Maintained by `post`
+    /// so cleanup follows the actual button lifecycle instead of guessing from `state`.
+    private var pressedButtons: Set<CGMouseButton> = []
     private var longPressToken = 0
     private var lastTapTime = DispatchTime(uptimeNanoseconds: 0), lastTapPoint = CGPoint.zero
     private var clickCount = 1
     private var lastCount = 1 // the phone sends the fingers' midpoint, which jumps when a finger lands/lifts
     private var scrollRemainder = (x: 0.0, y: 0.0) // keeps sub-pixel finger movement
+    private let longPressDelayMs: Int
+    private let postEvent: (CGEventType, CGPoint, CGMouseButton, Int) -> Bool
 
     // Touch injection is briefly muted after the display layout changes: while the user is
     // arranging the preview in the GUI, a palm resting on the tablet reads as a touch and would
@@ -36,21 +42,120 @@ final class InputInjector {
     }
 
     /// Returns nil when Accessibility isn't granted (the host then runs view-only).
-    init?() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
-        guard AXIsProcessTrustedWithOptions(options) else {
+    /// Extra parameters have production defaults and exist only for deterministic unit tests.
+    init?(longPressDelayMs: Int = Config.longPressMs,
+          isTrusted: @escaping () -> Bool = InputInjector.defaultIsTrusted,
+          postEvent: @escaping (CGEventType, CGPoint, CGMouseButton, Int) -> Bool = InputInjector.postCGEvent) {
+        guard isTrusted() else {
             Log.info("Accessibility not granted: touch input disabled (view-only). Grant it to JAndMac Host and restart.")
             return nil
         }
+        self.longPressDelayMs = longPressDelayMs
+        self.postEvent = postEvent
+        queue.setSpecific(key: Self.queueKey, value: ())
         Log.info("touch input enabled")
     }
 
-    func handle(_ t: Touch, displayID: CGDirectDisplayID) {
+    private static func defaultIsTrusted() -> Bool {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    private static func postCGEvent(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton, _ clicks: Int) -> Bool {
+        guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button) else {
+            return false
+        }
+        e.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        e.post(tap: .cghidEventTap)
+        return true
+    }
+
+    func handle(_ t: Touch, displayID: CGDirectDisplayID, isActive: (() -> Bool)? = nil) {
         guard !Self.isMuted else { return }
         let b = CGDisplayBounds(displayID) // global coordinates, points
         let p = CGPoint(x: b.minX + Double(t.x) / 65535 * b.width, y: b.minY + Double(t.y) / 65535 * b.height)
-        queue.async { [self] in process(action: t.action, count: t.pointerCount, p) }
+        enqueue(t, p, isActive: isActive)
     }
+
+    private func enqueue(_ t: Touch, _ p: CGPoint, isActive: (() -> Bool)? = nil) {
+        queue.async { [self] in
+            // Re-check on the injector queue: a TOUCH read before disconnect but scheduled
+            // after it must not pollute a newer connection.
+            guard isActive?() ?? true else { return }
+            process(action: t.action, count: t.pointerCount, p)
+        }
+    }
+
+    /// Releases every held mouse button and clears all gesture state on `queue`.
+    /// Idempotent: once cleaned up, repeated calls post no additional events.
+    func cancelAll() {
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            // Never call `sync` from inside this queue.
+            queue.async { [self] in cancelAllOnQueue() }
+        } else {
+            // Synchronous so lifecycle callers know the MouseUp has been posted on return.
+            queue.sync { [self] in cancelAllOnQueue() }
+        }
+    }
+
+    private func cancelAllOnQueue() {
+        longPressToken += 1 // invalidates long-press callbacks scheduled before cleanup
+        let point = lastPoint
+        for button in pressedButtons.sorted(by: { $0.rawValue < $1.rawValue }) {
+            let up: CGEventType
+            switch button {
+            case .left: up = .leftMouseUp
+            case .right: up = .rightMouseUp
+            case .center: up = .otherMouseUp
+            @unknown default: up = .otherMouseUp
+            }
+            post(up, point, button: button)
+        }
+        pressedButtons.removeAll()
+        state = .idle
+        downPoint = .zero
+        lastPoint = .zero
+        lastCount = 1
+        lastTapTime = DispatchTime(uptimeNanoseconds: 0)
+        lastTapPoint = .zero
+        clickCount = 1
+        scrollRemainder = (0, 0)
+    }
+
+#if DEBUG
+    struct Snapshot {
+        let state: State
+        let pressedButtons: Set<CGMouseButton>
+        let longPressToken: Int
+        let lastTapTime: DispatchTime
+        let lastTapPoint: CGPoint
+        let clickCount: Int
+        let scrollRemainder: (x: Double, y: Double)
+    }
+
+    /// Read-only observer used by unit tests (no side effects).
+    var testSnapshot: Snapshot {
+        queue.sync {
+            Snapshot(state: state, pressedButtons: pressedButtons, longPressToken: longPressToken,
+                     lastTapTime: lastTapTime, lastTapPoint: lastTapPoint, clickCount: clickCount,
+                     scrollRemainder: scrollRemainder)
+        }
+    }
+
+    /// Test hook: inject a touch with an explicit global point (independent of display bounds).
+    func handleForTest(_ t: Touch, point: CGPoint, isActive: (() -> Bool)? = nil) {
+        guard !Self.isMuted else { return }
+        enqueue(t, point, isActive: isActive)
+    }
+
+    /// Test hook: clear the process-wide layout-change mute window so unit tests are isolated
+    /// from display reconfiguration notifications during the test run.
+    static func clearMuteForTest() {
+        suppressionLock.lock()
+        suppressionDeadline = .now()
+        suppressionLock.unlock()
+    }
+#endif
 
     private func process(action: Int, count: Int, _ p: CGPoint) {
         switch action {
@@ -62,7 +167,7 @@ final class InputInjector {
             post(.mouseMoved, p)
             longPressToken += 1
             let token = longPressToken
-            queue.asyncAfter(deadline: .now() + .milliseconds(Config.longPressMs)) { [self] in
+            queue.asyncAfter(deadline: .now() + .milliseconds(longPressDelayMs)) { [self] in
                 guard token == longPressToken, state == .pending else { return }
                 state = .done // right click; ignore the rest of this touch
                 post(.rightMouseDown, downPoint, button: .right)
@@ -118,9 +223,12 @@ final class InputInjector {
     }
 
     private func post(_ type: CGEventType, _ p: CGPoint, button: CGMouseButton = .left, clicks: Int = 1) {
-        guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return }
-        e.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
-        e.post(tap: .cghidEventTap)
+        guard postEvent(type, p, button, clicks) else { return }
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: pressedButtons.insert(button)
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp: pressedButtons.remove(button)
+        default: break
+        }
     }
 
     private func distance(_ a: CGPoint, _ b: CGPoint) -> Double { hypot(a.x - b.x, a.y - b.y) }
