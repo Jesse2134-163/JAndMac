@@ -113,11 +113,19 @@ class Connection(
 
     internal fun isReaderAlive(): Boolean = reader.isAlive
 
+    /**
+     * True while the Host has sent CONFIG for the current stream and no RESIZE tore it down.
+     * Touch events are only sent in this state: the Host rejects TOUCH before CONFIG with
+     * UNEXPECTED_MESSAGE (PROTOCOL.md §6.2), and a RESIZE restarts the stream on the Host.
+     */
+    fun isStreamStarted(): Boolean = streamStarted && authenticatedEpoch != 0L
+
     /** Normal outgoing messages are gated until the first valid Host message proved auth success. */
     fun send(message: ByteArray) {
         if (!running) return
         val epoch = authenticatedEpoch
         if (epoch == 0L) return
+        if (message.isNotEmpty() && message[0] == Protocol.RESIZE.toByte()) streamStarted = false
         runCatching {
             writer.execute { writeLocked(epoch, message, requirePing = false) }
         } // rejected only while shutting down

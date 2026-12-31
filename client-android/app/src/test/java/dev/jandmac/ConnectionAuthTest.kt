@@ -928,6 +928,48 @@ class ConnectionAuthTest {
         assertArrayEquals(annexB, cfg.parameterSets)
     }
 
+    // 1b: CONFIG opens the stream-live gate; RESIZE closes it until the next CONFIG (TOUCH during
+    // the rebuild window would be rejected by the Host with UNEXPECTED_MESSAGE).
+    @Test
+    fun configOpensStreamLiveGateAndResizeClosesItUntilNextConfig() {
+        val (creds, store) = newCredentials()
+        val host = newHost()
+        val delay = DelayRecorder()
+        val hostSent = CountDownLatch(1)
+        val gotResize = CountDownLatch(1)
+        val config = Protocol.encodeMessage(Protocol.CONFIG, configPayload())
+        host.onConnection = { s, _ ->
+            val input = s.getInputStream()
+            val out = s.getOutputStream()
+            s.soTimeout = 5000
+            handshake(input)
+            out.write(config)
+            out.flush()
+            hostSent.countDown()
+            try {
+                while (true) {
+                    val frame = readFrame(input)
+                    if (frame.type == Protocol.RESIZE) {
+                        gotResize.countDown()
+                        out.write(config)
+                        out.flush()
+                    }
+                }
+            } catch (_: IOException) {
+            }
+        }
+        val c = newConnection(host, store, delay)
+        c.start()
+        assertTrue("host must send CONFIG", hostSent.await(4, TimeUnit.SECONDS))
+        await(message = "CONFIG marks the stream live") { c.isStreamStarted() }
+        c.send(Protocol.resize(1920, 1080, 320))
+        assertFalse("RESIZE must close the stream-live gate until the next CONFIG", c.isStreamStarted())
+        assertTrue("RESIZE must reach the host", gotResize.await(4, TimeUnit.SECONDS))
+        await(message = "the next CONFIG reopens the stream-live gate") { c.isStreamStarted() }
+        assertHostOk(host)
+        c.stop()
+    }
+
     // 2: valid FRAME as first Host message confirms auth.
     @Test
     fun validFrameAsFirstHostMessageConfirmsAuthentication() {

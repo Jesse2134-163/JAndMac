@@ -75,6 +75,28 @@ final class Server {
     private var statsTimer: DispatchSourceTimer?
     private var authTimer: DispatchSourceTimer?
 
+    /// Inbound message-ordering state of the bound connection (PROTOCOL.md §6.2). All transitions
+    /// happen under `lock`, so the reader thread, `send(CONFIG)` and connection teardown agree.
+    private enum ClientPhase {
+        case awaitingHello   // authenticated, no HELLO yet: only HELLO / PING allowed
+        case awaitingConfig  // HELLO (or a size-changing RESIZE) accepted, CONFIG not sent yet
+        case streaming       // CONFIG sent: TOUCH / KEYFRAME_REQUEST become legal
+        var name: String {
+            switch self {
+            case .awaitingHello: return "awaitingHello"
+            case .awaitingConfig: return "awaitingConfig"
+            case .streaming: return "streaming"
+            }
+        }
+    }
+    private var clientPhase: ClientPhase = .awaitingHello // guarded by lock
+    private var clientSize = (width: 0, height: 0)         // last HELLO/RESIZE size; guarded by lock
+
+    /// Peer resets (RST) while the Host writes an ERROR/BYE/FRAME must never kill the process.
+    /// `SO_NOSIGPIPE` is set per accepted socket as well, but setsockopt is best-effort: ignoring
+    /// SIGPIPE process-wide is the guarantee, and a failed send simply drops that connection.
+    private static let sigPipeIgnored: Void = { signal(SIGPIPE, SIG_IGN) }()
+
     init(port: UInt16, timeouts: AuthTimeouts = .frozen,
          clock: @escaping () -> Double = MonotonicClock.now,
          statusLog: ((String) -> Void)? = nil) {
@@ -90,6 +112,7 @@ final class Server {
     }
 
     func start() throws {
+        _ = Self.sigPipeIgnored
         listenFD = socket(AF_INET, SOCK_STREAM, 0)
         guard listenFD >= 0 else { throw ProtocolError(description: "socket() failed: errno \(errno)") }
         var yes: Int32 = 1
@@ -190,6 +213,11 @@ final class Server {
     /// bounded FIFO (oldest dropped when full).
     func send(_ data: Data) {
         lock.lock()
+        // A CONFIG leaving the Host marks the bound stream as established for ordering checks
+        // (TOUCH/KEYFRAME_REQUEST before it are rejected with UNEXPECTED_MESSAGE).
+        if clientFD >= 0, data.first == MsgType.config.rawValue {
+            clientPhase = .streaming
+        }
         if data.first == MsgType.cursor.rawValue {
             enqueueWriteLocked(.cursor(data))
         } else {
@@ -349,10 +377,14 @@ final class Server {
                 return
             }
             var on: Int32 = 1
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, socklen_t(MemoryLayout<Int32>.size))
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            let nodelay = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, socklen_t(MemoryLayout<Int32>.size))
+            let nosig = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            if nodelay != 0 { Log.error("setsockopt(TCP_NODELAY) failed: errno \(errno)") }
+            if nosig != 0 { Log.error("setsockopt(SO_NOSIGPIPE) failed: errno \(errno) (SIGPIPE stays ignored process-wide)") }
             var sndTimeout = timeval(tv_sec: Config.writeTimeoutSeconds, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+            if setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size)) != 0 {
+                Log.error("setsockopt(SO_SNDTIMEO) failed: errno \(errno)")
+            }
 
             transitionLock.lock()
             let decision = gate.acceptConnection(now: clock())
@@ -417,6 +449,8 @@ final class Server {
         case .authRequired: return "auth required"
         case .malformedMessage: return "malformed message"
         case .messageTooLarge: return "message too large"
+        case .unexpectedMessage: return "unexpected message"
+        case .unsupportedVersion: return "unsupported version"
         default: return "internal error"
         }
     }
@@ -552,6 +586,8 @@ final class Server {
         clientFD = fd
         clientConnectionID = connectionID
         clientTokenGeneration = tokenGeneration
+        clientPhase = .awaitingHello
+        clientSize = (0, 0)
         lock.unlock()
         var timeout = timeval(tv_sec: Config.linkTimeoutSeconds, tv_usec: 0) // silent 3 s → dead link
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -575,6 +611,40 @@ final class Server {
         lock.unlock()
         shutdown(fd, SHUT_RDWR)
         close(fd)
+    }
+
+    /// Enforces the post-auth message-order matrix (PROTOCOL.md §6.2) on the reader thread.
+    /// Returns a token-free reason when the message is not allowed in the current phase; the
+    /// caller answers `ERROR(UNEXPECTED_MESSAGE)` and closes. PING is allowed after auth in every
+    /// phase. A size-changing RESIZE restarts the stream, so TOUCH/KEYFRAME_REQUEST wait for the
+    /// next CONFIG; a same-size RESIZE is a Session no-op and keeps the stream established.
+    private func orderingViolation(for message: Incoming, connectionID: UInt64) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard clientFD >= 0, clientConnectionID == connectionID else { return nil }
+        switch message {
+        case .ping:
+            return nil
+        case .hello(let h):
+            guard clientPhase == .awaitingHello else {
+                return "duplicate HELLO in phase \(clientPhase.name)"
+            }
+            clientPhase = .awaitingConfig
+            clientSize = (h.width, h.height)
+            return nil
+        case .resize(let w, let h, _):
+            guard clientPhase != .awaitingHello else { return "RESIZE before HELLO" }
+            if (w, h) != clientSize {
+                clientSize = (w, h)
+                clientPhase = .awaitingConfig
+            }
+            return nil
+        case .touch:
+            guard clientPhase == .streaming else { return "TOUCH before CONFIG in phase \(clientPhase.name)" }
+            return nil
+        case .keyframeRequest:
+            guard clientPhase == .streaming else { return "KEYFRAME_REQUEST before CONFIG in phase \(clientPhase.name)" }
+            return nil
+        }
     }
 
     /// Shuts down (not closes) connections that AuthGate asked to terminate. The owning thread
@@ -643,7 +713,25 @@ final class Server {
             guard length <= Config.maxMessageBytes else { reason = "message too large (\(length) bytes)"; break }
             guard let payload = length == 0 ? Data() : readExact(length) else { reason = "connection closed"; break }
             do {
-                delegate?.received(try parseIncoming(type: type, payload: payload), connectionID: connectionID)
+                let incoming = try parseIncoming(type: type, payload: payload)
+                if let violation = orderingViolation(for: incoming, connectionID: connectionID) {
+                    Log.info("protocol ordering violation from connection \(connectionID): \(violation)")
+                    send(errorMessage(type: .errorToClient, code: .unexpectedMessage, message: "unexpected message"))
+                    writeQueue.sync {} // let the single ERROR leave before the socket closes
+                    reason = violation
+                    break
+                }
+                delegate?.received(incoming, connectionID: connectionID)
+            } catch let error as ProtocolError {
+                // Valid framing whose type/fields are rejected after auth (e.g. duplicate AUTH or a
+                // client ERROR): answer with the ERROR code from the parser when one is host->client.
+                if let raw = error.code, let code = ProtocolErrorCode(rawValue: raw), code.isHostToClient {
+                    send(errorMessage(type: .errorToClient, code: code, message: Self.fixedMessage(for: code)))
+                    if code == .unsupportedVersion { send(encodeMessage(.bye)) } // ERROR + BYE + close
+                    writeQueue.sync {}
+                }
+                reason = "\(error)"
+                break
             } catch {
                 reason = "\(error)"
                 break

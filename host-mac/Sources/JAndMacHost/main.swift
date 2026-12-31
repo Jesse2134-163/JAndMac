@@ -4,6 +4,9 @@ import Foundation
 import ScreenCaptureKit
 
 // jandmac: run | display | selftest | doctor | request-permissions
+// A peer that resets while the Host writes (ERROR/BYE/FRAME) must never kill the process;
+// writes report EPIPE and only that connection is torn down (see Server.sigPipeIgnored).
+signal(SIGPIPE, SIG_IGN)
 Log.setup()
 let args = Array(CommandLine.arguments.dropFirst())
 let command = args.first ?? "help"

@@ -121,7 +121,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             credentials = store,
             onRetryExhausted = { epoch, sessionID -> onRetryExhausted(epoch, sessionID) },
         )
-        view.setOnTouchListener(TouchSender { connection.send(it) })
+        view.setOnTouchListener(TouchSender { if (connection.isStreamStarted()) connection.send(it) })
         Log.i(Protocol.TAG, "started, port $port")
     }
 

@@ -150,12 +150,17 @@ final class AuthServerIntegrationTests: XCTestCase {
         return out
     }
 
-    private func readError(_ fd: Int32) -> ErrorPayload? {
+    private func readFrame(_ fd: Int32) -> (type: UInt8, payload: Data)? {
         guard let header = readExact(fd, 5), header.count == 5 else { return nil }
         let type = header[0]
         let length = Int(header[1]) << 24 | Int(header[2]) << 16 | Int(header[3]) << 8 | Int(header[4])
         guard length <= maxMessagePayload, let payload = length == 0 ? Data() : readExact(fd, length) else { return nil }
-        return try? parseError(type: type, payload: payload)
+        return (type, payload)
+    }
+
+    private func readError(_ fd: Int32) -> ErrorPayload? {
+        guard let frame = readFrame(fd) else { return nil }
+        return try? parseError(type: frame.type, payload: frame.payload)
     }
 
     /// `allowReset` is for tests that deliberately write to a peer after the server closed the
@@ -294,6 +299,11 @@ final class AuthServerIntegrationTests: XCTestCase {
 
         XCTAssertTrue(sendAll(fd, pingMessage(42)))
         XCTAssertTrue(waitUntil { spy.pingCount == 1 })
+        // PROTOCOL §6.2: TOUCH is only legal once the Host has sent CONFIG for the stream.
+        server.send(configMessage(codec: .h264, width: 1600, height: 2400, fps: 60,
+                                  parameterSets: Data([0, 0, 0, 1, 0x67]), protocolVersion: 3,
+                                  displayWidthPt: 800, displayHeightPt: 1200))
+        XCTAssertEqual(readFrame(fd)?.type, MsgType.config.rawValue)
         XCTAssertTrue(sendAll(fd, encodeMessage(.touch, Data([0, 0, 1, 0x80, 0, 0x80, 0]))))
         XCTAssertTrue(waitUntil { spy.touchCount == 1 })
         XCTAssertEqual(spy.disconnectCount, 0)
@@ -747,5 +757,185 @@ final class AuthServerIntegrationTests: XCTestCase {
         XCTAssertTrue(waitUntil { spy.disconnectCount == 2 })
         XCTAssertEqual(spy.disconnectGeneration(for: newID), 2)
         XCTAssertEqual(spy.disconnectGeneration(for: oldID), 1)
+    }
+
+    // MARK: - PROTOCOL §6.2 message-order matrix (O3 / O4 / O8)
+
+    private func resizeMessage(width: Int = 1200, height: Int = 2400, dpi: Int = 320) -> Data {
+        var p = Data()
+        p.appendBE(UInt16(width))
+        p.appendBE(UInt16(height))
+        p.appendBE(UInt16(dpi))
+        return encodeMessage(.resize, p)
+    }
+
+    private func touchMessage() -> Data {
+        encodeMessage(.touch, Data([0, 0, 1, 0x80, 0, 0x80, 0]))
+    }
+
+    private func validConfig() -> Data {
+        configMessage(codec: .h264, width: 1600, height: 2400, fps: 60,
+                      parameterSets: Data([0, 0, 0, 1, 0x67]), protocolVersion: 3,
+                      displayWidthPt: 800, displayHeightPt: 1200)
+    }
+
+    /// Authenticated, bound, no HELLO yet.
+    private func authenticateOnly(_ server: Server, _ spy: SpySessionDelegate) -> Int32 {
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        let fd = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA)))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && server.hasClient })
+        return fd
+    }
+
+    /// AUTH + HELLO in one write; returns the fd with HELLO accepted, no CONFIG sent yet.
+    private func authenticateAndHello(_ server: Server, _ spy: SpySessionDelegate) -> Int32 {
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        let fd = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 && server.hasClient })
+        return fd
+    }
+
+    func testO3ResizeBeforeHelloIsRejectedWithUnexpectedMessage() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateOnly(server, spy)
+        XCTAssertTrue(sendAll(fd, resizeMessage()))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.unexpectedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.helloCount, 0)
+        XCTAssertEqual(spy.otherCount, 0, "RESIZE before HELLO must never reach the Session")
+        XCTAssertEqual(server.tokenState, .invalidated)
+    }
+
+    func testO3TouchBeforeHelloIsRejectedWithUnexpectedMessage() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateOnly(server, spy)
+        XCTAssertTrue(sendAll(fd, touchMessage()))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.unexpectedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.touchCount, 0, "TOUCH before HELLO must never be injected")
+        XCTAssertEqual(spy.inputInjectAttempts, 0)
+        XCTAssertEqual(server.tokenState, .invalidated)
+    }
+
+    func testO4TouchBeforeConfigIsRejectedWithUnexpectedMessage() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateAndHello(server, spy)
+        XCTAssertTrue(sendAll(fd, touchMessage()))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.unexpectedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.touchCount, 0, "TOUCH before CONFIG must never be injected")
+        XCTAssertEqual(spy.inputInjectAttempts, 0)
+        XCTAssertEqual(spy.helloCount, 1)
+        XCTAssertEqual(server.tokenState, .invalidated)
+    }
+
+    func testKeyframeRequestBeforeConfigIsRejected() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateAndHello(server, spy)
+        XCTAssertTrue(sendAll(fd, encodeMessage(.keyframeRequest)))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.unexpectedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.otherCount, 0)
+    }
+
+    func testO8DuplicateHelloAfterStreamEstablishedIsRejected() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateAndHello(server, spy)
+        server.send(validConfig())
+        XCTAssertEqual(readFrame(fd)?.type, MsgType.config.rawValue)
+        XCTAssertTrue(sendAll(fd, touchMessage()))
+        XCTAssertTrue(waitUntil { spy.touchCount == 1 })
+
+        XCTAssertTrue(sendAll(fd, helloMessage()))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.unexpectedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.helloCount, 1, "duplicate HELLO must not be re-negotiated or rebuild the display")
+        XCTAssertEqual(server.tokenState, .invalidated)
+    }
+
+    func testSizeChangingResizeRestartsConfigGateUntilNextConfig() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateAndHello(server, spy)
+        server.send(validConfig())
+        XCTAssertEqual(readFrame(fd)?.type, MsgType.config.rawValue)
+
+        // RESIZE is allowed while streaming, but restarts the stream: TOUCH waits for the new CONFIG.
+        XCTAssertTrue(sendAll(fd, resizeMessage(width: 2400, height: 1200)))
+        XCTAssertTrue(waitUntil { spy.otherCount == 1 })
+        XCTAssertTrue(sendAll(fd, touchMessage()))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.unexpectedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.touchCount, 0)
+    }
+
+    func testSameSizeResizeKeepsStreamEstablished() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateAndHello(server, spy)
+        server.send(validConfig())
+        XCTAssertEqual(readFrame(fd)?.type, MsgType.config.rawValue)
+
+        // Same size as HELLO: Session treats it as a no-op, so the stream stays established.
+        XCTAssertTrue(sendAll(fd, resizeMessage(width: 1600, height: 2400)))
+        XCTAssertTrue(waitUntil { spy.otherCount == 1 })
+        XCTAssertTrue(sendAll(fd, touchMessage()))
+        XCTAssertTrue(waitUntil { spy.touchCount == 1 })
+        XCTAssertEqual(spy.disconnectCount, 0)
+    }
+
+    func testDuplicateAuthAfterAuthGetsUnexpectedMessageError() throws {
+        let (server, spy, _) = try startServer()
+        let fd = authenticateAndHello(server, spy)
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA)))
+        let err = readError(fd)
+        XCTAssertEqual(err?.code, ProtocolErrorCode.unexpectedMessage.rawValue)
+        XCTAssertTrue(waitForEOF(fd))
+        XCTAssertTrue(waitUntil { spy.disconnectCount == 1 })
+        XCTAssertEqual(spy.helloCount, 1)
+    }
+
+    // MARK: - T-18: peer reset during ERROR write must not kill the Host (SIGPIPE)
+
+    func testT18PeerResetBeforeErrorWriteKeepsServerAlive() throws {
+        let (server, spy, _) = try startServer()
+        XCTAssertTrue(server.loadToken(line: hexLine(tokenA)))
+        server.markTokenDelivered()
+        for i in 0..<10 {
+            XCTAssertTrue(waitUntil { server.authSlotConnectionID == nil }, "iteration \(i)")
+            let fd = connect(port: server.boundPort)
+            XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil }, "iteration \(i)")
+            // Unauthenticated TOUCH makes the Host write ERROR(AUTH_REQUIRED); the peer resets
+            // without reading it, so that write hits a reset socket (EPIPE, not a process exit).
+            XCTAssertTrue(sendAll(fd, touchMessage()), "iteration \(i)")
+            var lg = linger(l_onoff: 1, l_linger: 0)
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, socklen_t(MemoryLayout<linger>.size))
+            Darwin.close(fd)
+            clientFDs.removeAll { $0 == fd }
+            usleep(60_000)
+        }
+        // Still alive and fully functional: a normal authed session succeeds afterwards.
+        let fd = connect(port: server.boundPort)
+        XCTAssertTrue(waitUntil { server.authSlotConnectionID != nil })
+        XCTAssertTrue(sendAll(fd, authMessage(tokenA) + helloMessage()))
+        XCTAssertTrue(waitUntil { spy.authCount == 1 && spy.helloCount == 1 && server.hasClient })
+        XCTAssertTrue(server.hasClient)
+        XCTAssertEqual(server.tokenState, .authenticated)
     }
 }
