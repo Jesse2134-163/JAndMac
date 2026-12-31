@@ -129,6 +129,14 @@ final class Session: ServerDelegate {
 
     func start() throws { try server.start() }
 
+    /// Called from the display-reconfiguration callback (any thread): synchronously start the
+    /// 1.5 s mute window, then terminate any in-flight gesture on the current injector.
+    /// Async on `queue` so a callback on the main thread can never deadlock against `onMain`.
+    func muteAfterLayoutChange() {
+        InputInjector.muteAfterLayoutChange()
+        queue.async { [self] in injector?.cancelAll() }
+    }
+
     // Read-only observers used by tests (no side effects; pre-auth values stay false/0).
     var boundPort: UInt16 { server.boundPort }
     var authSlotActive: Bool { server.authSlotConnectionID != nil }

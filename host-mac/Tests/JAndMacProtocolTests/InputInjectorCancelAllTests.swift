@@ -50,6 +50,26 @@ final class InputInjectorCancelAllTests: XCTestCase {
         var downCount: Int { lock.lock(); defer { lock.unlock() }; return downs }
     }
 
+    /// Pauses the first left MouseUp on the injector queue so a test can enqueue a TOUCH
+    /// behind an in-progress `cancelAll()` without sleeps or races.
+    private final class PauseUpGate {
+        private let lock = NSLock()
+        private var armed = true
+        let entered = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+
+        func check(_ type: CGEventType) {
+            lock.lock()
+            let shouldWait = armed && type == .leftMouseUp
+            if shouldWait { armed = false }
+            lock.unlock()
+            if shouldWait {
+                entered.signal()
+                _ = proceed.wait(timeout: .now() + 2)
+            }
+        }
+    }
+
     private let p0 = CGPoint(x: 100, y: 100)
     private let p1 = CGPoint(x: 160, y: 100) // > Config.tapSlopPoints from p0
     private let longPressDelayMs = 80
@@ -296,6 +316,123 @@ final class InputInjectorCancelAllTests: XCTestCase {
         XCTAssertEqual(sink.events.map(\.type), [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp])
     }
 
+    // MARK: - P1-1: layout-change mute cleanup
+
+    func testLayoutMuteFromPendingInvalidatesLongPress() {
+        let (inj, sink) = makeInjector()
+        send(inj, 0, p0)
+        XCTAssertEqual(inj.testSnapshot.state, .pending)
+        let tokenBefore = inj.testSnapshot.longPressToken
+
+        InputInjector.muteAfterLayoutChange()
+        inj.cancelAll()
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertGreaterThan(inj.testSnapshot.longPressToken, tokenBefore)
+        waitLongPressWindow()
+        XCTAssertEqual(sink.count(.rightMouseDown), 0)
+        XCTAssertEqual(sink.count(.rightMouseUp), 0)
+        XCTAssertEqual(sink.count(.leftMouseUp), 0)
+    }
+
+    func testLayoutMuteFromDraggingPostsOnePairedMouseUp() {
+        let (inj, sink) = makeInjector()
+        startDrag(inj)
+        sink.clear()
+
+        InputInjector.muteAfterLayoutChange()
+        inj.cancelAll()
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
+        XCTAssertEqual(sink.events.first?.button, .left)
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+    }
+
+    func testLayoutMuteDropsDownMoveUpCancelAndAllowsNewGestureAfterMute() {
+        let (inj, sink) = makeInjector()
+        startDrag(inj)
+        InputInjector.muteAfterLayoutChange()
+        inj.cancelAll()
+        sink.clear()
+
+        for action in [0, 1, 2, 3] { send(inj, action, p1) }
+        XCTAssertTrue(sink.events.isEmpty)
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+
+        InputInjector.clearMuteForTest()
+        send(inj, 0, p0)
+        XCTAssertEqual(inj.testSnapshot.state, .pending)
+        send(inj, 1, p1)
+        send(inj, 2, p1)
+        XCTAssertEqual(sink.events.map(\.type), [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+    }
+
+    func testPreMuteEnqueuedTouchIsDroppedAfterCleanup() {
+        let sink = Sink()
+        let gate = PauseUpGate()
+        let inj = InputInjector(longPressDelayMs: longPressDelayMs, isTrusted: { true }) { type, p, button, clicks in
+            gate.check(type)
+            return sink.record(type, p, button, clicks)
+        }!
+        startDrag(inj)
+        let genBefore = InputInjector.muteGenerationForTest()
+        sink.clear()
+
+        DispatchQueue.global().async {
+            InputInjector.muteAfterLayoutChange()
+            inj.cancelAll()
+        }
+        // `cancelAll`'s MouseUp is paused on the injector queue; enqueue a DOWN that captured the
+        // pre-mute generation behind it. It must be dropped once cleanup finishes.
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 2), .success)
+        inj.enqueueForTest(touch(0, p0), point: p0, muteGeneration: genBefore)
+        gate.proceed.signal()
+
+        _ = inj.testSnapshot // barrier: cleanup and the stale TOUCH have both executed
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+        InputInjector.clearMuteForTest()
+    }
+
+    func testRepeatedLayoutMutePostsOnlyOneMouseUp() {
+        let (inj, sink) = makeInjector()
+        startDrag(inj)
+        sink.clear()
+
+        for _ in 0..<3 {
+            InputInjector.muteAfterLayoutChange()
+            inj.cancelAll()
+        }
+        XCTAssertEqual(sink.count(.leftMouseUp), 1)
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+    }
+
+    func testLayoutMuteMouseUpFailureRetainsButtonForRetry() {
+        let sink = Sink()
+        let gate = UpFailureGate()
+        let inj = InputInjector(longPressDelayMs: longPressDelayMs, isTrusted: { true }) { type, p, button, clicks in
+            guard !gate.shouldFail(type) else { return false }
+            return sink.record(type, p, button, clicks)
+        }!
+        startDrag(inj)
+        sink.clear()
+
+        InputInjector.muteAfterLayoutChange()
+        inj.cancelAll()
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertEqual(inj.testSnapshot.pressedButtons, [.left])
+        XCTAssertTrue(sink.events.isEmpty)
+
+        InputInjector.muteAfterLayoutChange()
+        inj.cancelAll()
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
+        XCTAssertEqual(gate.downCount, 1)
+    }
+
     // MARK: - Session lifecycle integration
 
     func testSessionDisconnectCleansHeldMouseButton() {
@@ -336,5 +473,27 @@ final class InputInjectorCancelAllTests: XCTestCase {
         XCTAssertEqual(inj.testSnapshot.state, .idle)
         session.stopStreamForTest()
         XCTAssertEqual(sink.count(.leftMouseUp), 1)
+    }
+
+    func testSessionMuteAfterLayoutChangeCleansHeldButton() {
+        let session = makeSession()
+        let (inj, sink) = makeInjector()
+        defer { session.setInjectorForTest(nil); session.shutdown() }
+
+        session.clientAuthenticated(connectionID: 13, tokenGeneration: 1)
+        session.setInjectorForTest(inj)
+        startDrag(inj)
+        sink.clear()
+
+        // Production callback path: CG reconfiguration -> Session.muteAfterLayoutChange().
+        session.muteAfterLayoutChange()
+        waitUntil { inj.testSnapshot.pressedButtons.isEmpty }
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        sink.clear()
+
+        send(inj, 0, p0)
+        XCTAssertTrue(sink.events.isEmpty)
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
     }
 }

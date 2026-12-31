@@ -32,8 +32,13 @@ case "run":
     Log.info("JAndMac host: codec \(config.codec.rawValue), \(config.fps) fps, bitrate \(bitrateText) Mbit/s, hiDPI \(config.hiDPI) scale \(config.scale)\(config.mirror ? ", mirror" : "")")
     // Any layout change (the GUI moving the virtual display, a display appearing/vanishing)
     // briefly mutes touch injection so a palm resting on the tablet cannot steal the pointer.
-    CGDisplayRegisterReconfigurationCallback({ _, _, _ in InputInjector.muteAfterLayoutChange() }, nil)
     let session = Session(config: config)
+    // `userInfo` is the API's own context channel: no global registry, and `session` lives until
+    // process exit (CFRunLoopRun + signal handlers retain it in this scope).
+    CGDisplayRegisterReconfigurationCallback({ _, _, info in
+        guard let info else { return }
+        Unmanaged<Session>.fromOpaque(info).takeUnretainedValue().muteAfterLayoutChange()
+    }, Unmanaged.passUnretained(session).toOpaque())
     do { try session.start() } catch { fail("\(error)") }
     onSignals { session.shutdown() }
     TokenInputReader(onLine: { line in

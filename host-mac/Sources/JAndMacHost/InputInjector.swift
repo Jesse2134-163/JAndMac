@@ -19,6 +19,8 @@ final class InputInjector {
     private var clickCount = 1
     private var lastCount = 1 // the phone sends the fingers' midpoint, which jumps when a finger lands/lifts
     private var scrollRemainder = (x: 0.0, y: 0.0) // keeps sub-pixel finger movement
+    /// Latest static mute generation whose gesture cleanup has run on `queue`.
+    private var cleanedMuteGeneration: UInt64 = 0
     private let longPressDelayMs: Int
     private let postEvent: (CGEventType, CGPoint, CGMouseButton, Int) -> Bool
 
@@ -27,18 +29,23 @@ final class InputInjector {
     // yank the Mac pointer onto the extension screen right after the drag ends.
     private static let suppressionLock = NSLock()
     private static var suppressionDeadline: DispatchTime = .now()
+    /// Bumped together with `suppressionDeadline` on every layout-change mute. TOUCH captured
+    /// before a mute begins carries the old generation and is dropped on the injector queue even
+    /// if it executes after the mute's cleanup.
+    private static var muteGeneration: UInt64 = 0
 
-    /// Called from the display-reconfiguration callback (any thread).
+    /// Called from the display-reconfiguration callback (any thread), via `Session`.
     static func muteAfterLayoutChange() {
         suppressionLock.lock()
         suppressionDeadline = DispatchTime.now() + .milliseconds(1500)
+        muteGeneration &+= 1
         suppressionLock.unlock()
     }
 
-    private static var isMuted: Bool {
+    private static var currentMuteState: (muted: Bool, generation: UInt64) {
         suppressionLock.lock()
         defer { suppressionLock.unlock() }
-        return DispatchTime.now() < suppressionDeadline
+        return (DispatchTime.now() < suppressionDeadline, muteGeneration)
     }
 
     /// Returns nil when Accessibility isn't granted (the host then runs view-only).
@@ -71,14 +78,23 @@ final class InputInjector {
     }
 
     func handle(_ t: Touch, displayID: CGDirectDisplayID, isActive: (() -> Bool)? = nil) {
-        guard !Self.isMuted else { return }
+        let mute = Self.currentMuteState
+        guard !mute.muted else { return }
         let b = CGDisplayBounds(displayID) // global coordinates, points
         let p = CGPoint(x: b.minX + Double(t.x) / 65535 * b.width, y: b.minY + Double(t.y) / 65535 * b.height)
-        enqueue(t, p, isActive: isActive)
+        enqueue(t, p, muteGeneration: mute.generation, isActive: isActive)
     }
 
-    private func enqueue(_ t: Touch, _ p: CGPoint, isActive: (() -> Bool)? = nil) {
+    private func enqueue(_ t: Touch, _ p: CGPoint, muteGeneration enqueuedGeneration: UInt64,
+                         isActive: (() -> Bool)? = nil) {
         queue.async { [self] in
+            let mute = Self.currentMuteState
+            // A layout-change mute may begin after `handle` passed its entry check: drop that
+            // TOUCH here so no pre-mute gesture can be (re-)established after cleanup.
+            guard mute.generation == enqueuedGeneration, !mute.muted else { return }
+            // Terminate any gesture from the previous generation at the mute boundary on this
+            // queue, even if the layout callback's `cancelAll()` has not reached it yet.
+            if cleanedMuteGeneration != mute.generation { cancelAllOnQueue() }
             // Re-check on the injector queue: a TOUCH read before disconnect but scheduled
             // after it must not pollute a newer connection.
             guard isActive?() ?? true else { return }
@@ -99,6 +115,7 @@ final class InputInjector {
     }
 
     private func cancelAllOnQueue() {
+        cleanedMuteGeneration = Self.currentMuteState.generation
         longPressToken += 1 // invalidates long-press callbacks scheduled before cleanup
         let point = lastPoint
         for button in pressedButtons.sorted(by: { $0.rawValue < $1.rawValue }) {
@@ -145,8 +162,21 @@ final class InputInjector {
 
     /// Test hook: inject a touch with an explicit global point (independent of display bounds).
     func handleForTest(_ t: Touch, point: CGPoint, isActive: (() -> Bool)? = nil) {
-        guard !Self.isMuted else { return }
-        enqueue(t, point, isActive: isActive)
+        let mute = Self.currentMuteState
+        guard !mute.muted else { return }
+        enqueue(t, point, muteGeneration: mute.generation, isActive: isActive)
+    }
+
+    /// Test hook: enqueue a TOUCH as if `handle` had captured `muteGeneration` just before a
+    /// layout-change mute began (bypasses the entry check to test queue-level isolation).
+    func enqueueForTest(_ t: Touch, point: CGPoint, muteGeneration: UInt64,
+                        isActive: (() -> Bool)? = nil) {
+        enqueue(t, point, muteGeneration: muteGeneration, isActive: isActive)
+    }
+
+    static func muteGenerationForTest() -> UInt64 {
+        suppressionLock.lock(); defer { suppressionLock.unlock() }
+        return muteGeneration
     }
 
     /// Test hook: clear the process-wide layout-change mute window so unit tests are isolated
