@@ -105,6 +105,9 @@ final class AppState: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private let bg = DispatchQueue(label: "dev.jandmac.appstate", qos: .userInitiated)
+    /// Device scans can block for up to two 8 s adb timeouts under USB video load; keeping them
+    /// off `bg` prevents a slow scan from delaying stop/cleanup and display refreshes.
+    private let scanQueue = DispatchQueue(label: "dev.jandmac.appstate.scan", qos: .utility)
     private let auth = GuiAuthSession()
     private var lastSyncedAuthState: GuiAuthState = .stopped
     private var authTimer: DispatchSourceTimer?
@@ -116,6 +119,9 @@ final class AppState: ObservableObject {
     private var lastAdbError: String?
     private var lastAdbErrorLogged: Date?
     private var refreshingDevices = false
+    /// Set when the user clicks “重新检查” while a slow scan is already in flight; the explicit
+    /// refresh (the only path allowed to restart the adb server) runs right after that scan.
+    private var pendingUserRefresh = false
     private var refreshingDisplays = false
     private var refreshingPermissions = false
     private var lastPermissionsRefresh = Date.distantPast
@@ -231,25 +237,36 @@ final class AppState: ObservableObject {
         refreshPermissions(force: false)
     }
 
-    private func refreshDevices() {
-        guard !refreshingDevices else { return }
+    /// `userInitiated` is true only for an explicit "重新检查" click. Background polling never
+    /// restarts the shared adb server: a `kill-server` triggered by a 1.5 s poll cuts every
+    /// reverse/forward tunnel hosted by that server, including sessions owned by another JAndMac
+    /// instance or an external tool. Even an explicit refresh restarts only when no live session
+    /// or tunnel is detected (`DeviceManager.serverUse`).
+    private func refreshDevices(userInitiated: Bool = false) {
+        if refreshingDevices {
+            // A failed scan can hold the in-flight flag for up to two 8 s timeouts; never drop
+            // an explicit refresh click behind it — replay it as user-initiated when it ends.
+            if userInitiated { pendingUserRefresh = true }
+            return
+        }
         guard let adb = resources.adb else {
+            pendingUserRefresh = false
             if !devices.isEmpty { devices = [] }
             unauthorizedCount = 0
             offlineCount = 0
             return
         }
         refreshingDevices = true
+        pendingUserRefresh = false
         let cache = deviceCache
-        // Killing the wedged adb server is only safe while no session/tunnel exists.
-        let allowServerRestart: Bool
-        if case .idle = phase { allowServerRestart = true }
-        else if case .failed = phase { allowServerRestart = true }
-        else { allowServerRestart = false }
-        bg.async { [weak self] in
+        let allowServerRestart = userInitiated && phase.canStart
+        var serials = devices.map(\.serial)
+        if !activeSerial.isEmpty, !serials.contains(activeSerial) { serials.append(activeSerial) }
+        scanQueue.async { [weak self] in
             let result: Result<AdbScan, Error>
             do {
-                let scan = try DeviceManager.scanSerials(adb: adb, allowServerRestart: allowServerRestart)
+                let scan = try DeviceManager.scanSerials(adb: adb, serials: serials,
+                                                         allowServerRestart: allowServerRestart)
                 var nextCache = cache
                 var infos: [DeviceInfo] = []
                 for serial in scan.serials {
@@ -271,6 +288,10 @@ final class AppState: ObservableObject {
                 switch result {
                 case .success(let scan): self.applyScan(scan)
                 case .failure(let error): self.handleAdbError(error.localizedDescription)
+                }
+                if self.pendingUserRefresh {
+                    self.pendingUserRefresh = false
+                    self.refreshDevices(userInitiated: true)
                 }
             }
         }
@@ -310,15 +331,21 @@ final class AppState: ObservableObject {
 
     private func handleAdbError(_ message: String) {
         // Scans run every 1.5 s; a flaky USB moment must not spam the log. Log the first
-        // occurrence immediately, then at most once per 60 s while it persists. This is a
-        // transient, self-healing condition (the scan restarts the wedged adb server and
-        // retries), so it is a warning, not an error — red would read as a real failure.
+        // occurrence immediately, then at most once per 60 s while it persists. Background
+        // polling never restarts the adb server, so a timeout is a warning that will keep
+        // retrying (or tell the user an explicit refresh was skipped to protect a live session).
         if lastAdbError == message {
             if Date().timeIntervalSince(lastAdbErrorLogged ?? .distantPast) < 60 { return }
         }
         lastAdbError = message
         lastAdbErrorLogged = Date()
-        appendLog(.warning, "Android 设备检测超时：adb 服务无响应，已自动重启并重试")
+        let text: String
+        if message.contains("已跳过重启 adb 服务") {
+            text = "Android 设备检测超时：检测到正在使用的 adb 会话或隧道，已跳过重启 adb 服务"
+        } else {
+            text = "Android 设备检测超时：adb 服务无响应，自动重试中"
+        }
+        appendLog(.warning, text)
     }
 
     private func refreshDisplays() {
@@ -385,7 +412,7 @@ final class AppState: ObservableObject {
     }
 
     func refreshNow() {
-        refreshDevices()
+        refreshDevices(userInitiated: true)
         refreshDisplays()
         refreshPermissions(force: true)
     }

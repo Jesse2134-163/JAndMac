@@ -67,17 +67,98 @@ enum DeviceManager {
         }
     }
 
+    /// Whether the shared adb server is currently carrying a live session or tunnel.
+    enum AdbServerUse: Equatable {
+        case idle
+        case active(String)
+        case unknown(String)
+    }
+
+    private static func hasNonEmptyLine(_ text: String) -> Bool {
+        text.split(whereSeparator: { $0.isNewline })
+            .contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// True when something is LISTENing on the loopback TCP port (the Host binds 127.0.0.1:27183
+    /// for a live session). Uses `lsof` instead of connecting: a probe connection would be
+    /// accepted by the Host as a new peer and could disturb the live session. When the state
+    /// cannot be verified (lsof hung or failed), the port is treated as busy.
+    static func isLocalPortListening(port: Int) -> Bool {
+        guard let result = try? Shell.run("/usr/sbin/lsof",
+                                          ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"], timeout: 2) else {
+            return true
+        }
+        // lsof exits 1 with no output when nothing matches; any other non-zero is a failed check.
+        if result.status != 0 && result.status != 1 { return true }
+        return hasNonEmptyLine(result.stdout)
+    }
+
+    /// Snapshot of other users of the shared adb server. Killing the server tears down every
+    /// reverse/forward tunnel it hosts — including a JAndMac session started by another GUI
+    /// instance, a script, or an external tool — so a restart is only allowed when this is
+    /// definitively `.idle`. `.unknown` (timeouts, unexpected command failures) is never treated
+    /// as idle.
+    ///
+    /// Checks, cheapest and most independent of adb first:
+    /// 1. a local Host listening on the session port (live JAndMac session),
+    /// 2. `adb forward --list` (global forward tunnels),
+    /// 3. `adb -s <serial> reverse --list` for every known device (reverse tunnels).
+    static func serverUse(adb: URL, serials: [String], port: Int = defaultPort) -> AdbServerUse {
+        if isLocalPortListening(port: port) {
+            return .active("Host 正在监听 tcp:\(port)")
+        }
+        var unknownReason: String?
+        if let result = try? runAdb(adb, ["forward", "--list"], timeout: 3) {
+            if result.status == 0 {
+                if hasNonEmptyLine(result.stdout) { return .active("存在 adb forward 隧道") }
+            } else {
+                unknownReason = "adb forward --list 失败：\(compact(result))"
+            }
+        } else {
+            unknownReason = "adb forward --list 超时"
+        }
+        let knownSerials = serials.filter { !$0.isEmpty }
+        if knownSerials.isEmpty {
+            // Without a cached serial `adb reverse --list` only succeeds when exactly one device
+            // is attached; non-empty output still proves a tunnel exists (any error stays unknown).
+            if let result = try? runAdb(adb, ["reverse", "--list"], timeout: 3) {
+                if result.status == 0 {
+                    if hasNonEmptyLine(result.stdout) { return .active("存在 adb reverse 隧道") }
+                } else if unknownReason == nil {
+                    unknownReason = "adb reverse --list 失败：\(compact(result))"
+                }
+            } else if unknownReason == nil {
+                unknownReason = "adb reverse --list 超时"
+            }
+        }
+        for serial in knownSerials {
+            if let result = try? runAdb(adb, ["-s", serial, "reverse", "--list"], timeout: 3) {
+                if result.status == 0 {
+                    if hasNonEmptyLine(result.stdout) { return .active("存在 adb reverse 隧道（\(serial)）") }
+                } else if unknownReason == nil {
+                    unknownReason = "adb reverse --list 失败：\(compact(result))"
+                }
+            } else if unknownReason == nil {
+                unknownReason = "adb reverse --list 超时"
+            }
+        }
+        if let unknownReason { return .unknown(unknownReason) }
+        return .idle
+    }
+
     /// Runs `adb devices` and splits authorized / unauthorized / offline devices.
     /// USB enumeration can transiently stall adb (video streaming + installs keep the bus busy),
     /// so a timeout/failure is retried once before it is reported.
     ///
-    /// When `allowServerRestart` is set (only safe while NOT streaming: the reverse tunnel lives
-    /// inside the adb server), a failed scan also restarts the server first — a wedged server
-    /// (stalled USB transfer, device pulled mid-scan) otherwise blocks every later scan until
-    /// reboot. The bundled adb is the same platform-tools version as a typical SDK install, so
-    /// the restart heals both clients.
-    static func scanSerials(adb: URL, allowServerRestart: Bool = false) throws -> DeviceScanResult {
+    /// `allowServerRestart` must stay false for background polling: killing the shared adb server
+    /// from the 1.5 s device poll silently cut external sessions/tunnels while USB video load made
+    /// `adb devices` slow. Only an explicit user-initiated refresh may request a restart, and even
+    /// then it happens only when `serverUse` proves the server is idle; otherwise the scan is
+    /// retried and the thrown error explains why the restart was skipped.
+    static func scanSerials(adb: URL, serials: [String] = [], allowServerRestart: Bool = false,
+                            port: Int = defaultPort) throws -> DeviceScanResult {
         var lastError: Error?
+        var restartNote = ""
         for attempt in 0..<2 {
             do {
                 return try parseSerials(runAdb(adb, ["devices"], timeout: 8))
@@ -85,14 +166,27 @@ enum DeviceManager {
                 lastError = error
                 if attempt == 0 {
                     if allowServerRestart {
-                        _ = try? Shell.run(adb.path, ["kill-server"], timeout: 5,
-                                           extraEnvironment: ["ADB_MDNS": "0", "ADB_MDNS_AUTO_CONNECT": "0"])
+                        switch serverUse(adb: adb, serials: serials, port: port) {
+                        case .idle:
+                            _ = try? Shell.run(adb.path, ["kill-server"], timeout: 5,
+                                               extraEnvironment: ["ADB_MDNS": "0", "ADB_MDNS_AUTO_CONNECT": "0"])
+                        case .active(let reason):
+                            restartNote = "（检测到 \(reason)，已跳过重启 adb 服务）"
+                        case .unknown(let reason):
+                            restartNote = "（无法确认 adb 服务空闲：\(reason)，已跳过重启 adb 服务）"
+                        }
                     }
                     usleep(300_000)
                 }
             }
         }
-        throw lastError ?? DeviceError.adbFailed("adb devices 未知错误")
+        if let lastError {
+            let base: String
+            if case DeviceError.adbFailed(let text) = lastError { base = text }
+            else { base = lastError.localizedDescription }
+            throw DeviceError.adbFailed(base + restartNote)
+        }
+        throw DeviceError.adbFailed("adb devices 未知错误")
     }
 
 
