@@ -722,16 +722,7 @@ class ConnectionAuthTest {
             s.soTimeout = 5000
             handshake(input)
             sendPong(out, 1L)
-            val configPayload = ByteBuffer.allocate(11)
-                .put(Protocol.CODEC_H264.toByte())
-                .putShort(1080)
-                .putShort(1920)
-                .put(60)
-                .putShort(360)
-                .putShort(640)
-                .put(0)
-                .array()
-            out.write(Protocol.encodeMessage(Protocol.CONFIG, configPayload))
+            out.write(Protocol.encodeMessage(Protocol.CONFIG, configPayload()))
             out.write(Protocol.encodeMessage(Protocol.CURSOR, byteArrayOf(1, 0, 0, 10, 0, 20)))
             out.flush()
             Thread.sleep(100)
@@ -1088,6 +1079,123 @@ class ConnectionAuthTest {
     @Test
     fun unknownFirstHostMessageTypeClearsTokenAndStopsWithoutReconnect() {
         verifyFirstHostMessageRejected(Protocol.encodeMessage(0x7F, byteArrayOf(0, 1, 2)))
+    }
+
+    // --- P2-6: steady-state inbound messages use the same strict parser as the first message ---
+
+    private fun runInvalidSteadyStateMessageTest(
+        malformed: ByteArray,
+        onStreamConfig: (StreamConfig) -> Unit = {},
+        onCursor: (CursorState) -> Unit = {},
+    ) {
+        val (creds, store) = newCredentials()
+        val host = newHost()
+        val delay = DelayRecorder()
+        val hostSent = CountDownLatch(1)
+        host.onConnection = { s, _ ->
+            val input = s.getInputStream()
+            val out = s.getOutputStream()
+            s.soTimeout = 5000
+            handshake(input)
+            // Valid first message confirms auth; then the malformed steady-state message.
+            out.write(Protocol.encodeMessage(Protocol.CONFIG, configPayload()))
+            out.write(malformed)
+            out.flush()
+            hostSent.countDown()
+            try { input.read() } catch (_: IOException) {}
+        }
+        val c = newConnection(host, store, delay, onStreamConfig = onStreamConfig, onCursor = onCursor)
+        c.start()
+        assertTrue(hostSent.await(4, TimeUnit.SECONDS))
+        await(message = "malformed steady-state message terminates without reconnect") {
+            !c.isReaderAlive()
+        }
+        Thread.sleep(250)
+        assertEquals("strict steady-state error must not reconnect", 1, host.accepted.get())
+        assertTrue("strict steady-state error must not use the 1 s retry rhythm", delay.sleeps.isEmpty())
+        assertEquals(0L, c.currentEpoch())
+        assertHostOk(host)
+        c.stop()
+    }
+
+    @Test
+    fun malformedSteadyStateCursorShapeIsRejected() {
+        val visible = AtomicInteger(0)
+        runInvalidSteadyStateMessageTest(
+            Protocol.encodeMessage(Protocol.CURSOR, byteArrayOf(1, 2, 0, 10, 0, 20)),
+            onCursor = { if (it.visible) visible.incrementAndGet() },
+        )
+        assertEquals("malformed CURSOR must never be delivered", 0, visible.get())
+    }
+
+    @Test
+    fun malformedSteadyStateCursorTrailingBytesIsRejected() {
+        val seen = AtomicInteger(0)
+        runInvalidSteadyStateMessageTest(
+            Protocol.encodeMessage(Protocol.CURSOR, byteArrayOf(1, 0, 0, 10, 0, 20, 0)),
+            onCursor = { if (it.visible) seen.incrementAndGet() },
+        )
+        assertEquals("CURSOR with trailing bytes must never be delivered", 0, seen.get())
+    }
+
+    @Test
+    fun malformedSteadyStateFrameIsRejected() {
+        runInvalidSteadyStateMessageTest(
+            Protocol.encodeMessage(Protocol.FRAME, framePayload(keyframe = 2)),
+        )
+    }
+
+    @Test
+    fun malformedSteadyStateConfigIsRejectedBeforeApply() {
+        val configs = AtomicInteger(0)
+        runInvalidSteadyStateMessageTest(
+            Protocol.encodeMessage(Protocol.CONFIG, configPayload(codec = 3)),
+            onStreamConfig = { configs.incrementAndGet() },
+        )
+        // The first valid CONFIG applied once; the malformed steady-state CONFIG must not apply.
+        assertEquals(1, configs.get())
+    }
+
+    @Test
+    fun malformedSteadyStatePongTrailingBytesIsRejected() {
+        val payload = ByteBuffer.allocate(9).putLong(5L).put(0).array()
+        runInvalidSteadyStateMessageTest(Protocol.encodeMessage(Protocol.PONG, payload))
+    }
+
+    @Test
+    fun unknownSteadyStateMessageTypeIsRejected() {
+        runInvalidSteadyStateMessageTest(Protocol.encodeMessage(0x7F, byteArrayOf(0, 1, 2)))
+    }
+
+    @Test
+    fun validSteadyStateFrameAndCursorStillDeliver() {
+        val (creds, store) = newCredentials()
+        val host = newHost()
+        val delay = DelayRecorder()
+        val cursorLatch = CountDownLatch(1)
+        var cursorSeen: CursorState? = null
+        host.onConnection = { s, _ ->
+            val input = s.getInputStream()
+            val out = s.getOutputStream()
+            s.soTimeout = 5000
+            handshake(input)
+            out.write(Protocol.encodeMessage(Protocol.CONFIG, configPayload()))
+            out.write(Protocol.encodeMessage(Protocol.FRAME, framePayload(keyframe = 1)))
+            out.write(Protocol.encodeMessage(Protocol.CURSOR, byteArrayOf(1, 0, 0, 10, 0, 20)))
+            out.flush()
+            try { input.read() } catch (_: IOException) {}
+        }
+        val c = newConnection(
+            host, store, delay,
+            onCursor = { state -> if (state.visible) { cursorSeen = state; cursorLatch.countDown() } },
+        )
+        c.start()
+        assertTrue("valid steady-state CURSOR after CONFIG+FRAME must be delivered",
+            cursorLatch.await(4, TimeUnit.SECONDS))
+        assertEquals(10, cursorSeen!!.x)
+        assertEquals(20, cursorSeen!!.y)
+        assertHostOk(host)
+        c.stop()
     }
 
     // --- loopback fake Host ---

@@ -265,6 +265,9 @@ final class Session: ServerDelegate {
                 Log.info("keyframe requested by phone (#\(keyframeRequests))")
                 encoder?.requestKeyframe()
                 capturer.redeliverLast()
+                // P1-5: the phone rebuilds its Surface (e.g. back from background) and asks for a
+                // keyframe; a static pointer must become visible again without mouse movement.
+                cursorTracker.forceSend()
             }
         case .hello(let h): queue.async { [self] in
             guard isActiveConnection(connectionID) else { return }
@@ -295,16 +298,16 @@ final class Session: ServerDelegate {
         fps = max(1, min(config.fps, h.maxFps > 0 ? h.maxFps : 60))
         if display.displayID != 0 && (h.width, h.height) != (phoneSize.width, phoneSize.height) {
             phoneSize = (h.width, h.height, h.dpi)
-            guard onMain({ display.resize(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else { return fatal("resize failed") }
+            guard onMain({ display.resize(widthPx: h.width, heightPx: h.height, dpi: h.dpi, fps: fps) }) else { return fatal("resize failed") }
         } else if display.displayID == 0 {
             phoneSize = (h.width, h.height, h.dpi)
-            guard onMain({ display.create(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else { return fatal("cannot create virtual display") }
+            guard onMain({ display.create(widthPx: h.width, heightPx: h.height, dpi: h.dpi, fps: fps) }) else { return fatal("cannot create virtual display") }
         } else {
             // Same size as before and the display object still exists (phone reconnected):
             // verify it is actually online at the pending mode, otherwise wait or rebuild it.
             // Skipping this check used to stream against a half-registered display.
             phoneSize = (h.width, h.height, h.dpi)
-            guard onMain({ display.ensureOnline(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else {
+            guard onMain({ display.ensureOnline(widthPx: h.width, heightPx: h.height, dpi: h.dpi, fps: fps) }) else {
                 return fatal("virtual display did not come online")
             }
         }
@@ -316,7 +319,7 @@ final class Session: ServerDelegate {
         Log.info("RESIZE: \(w)x\(h) px, \(dpi) dpi")
         stopStream()
         phoneSize = (w, h, dpi)
-        guard onMain({ display.resize(widthPx: w, heightPx: h, dpi: dpi) }) else { return fatal("resize failed") }
+        guard onMain({ display.resize(widthPx: w, heightPx: h, dpi: dpi, fps: fps) }) else { return fatal("resize failed") }
         startStream()
     }
 

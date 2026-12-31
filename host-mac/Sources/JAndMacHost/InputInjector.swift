@@ -99,10 +99,16 @@ final class InputInjector {
                 isActive: (() -> Bool)? = nil) {
         let mute = Self.currentMuteState
         guard !mute.muted else { return }
-        let p = CGPoint(x: bounds.minX + Double(t.x) / 65535 * bounds.width,
-                        y: bounds.minY + Double(t.y) / 65535 * bounds.height)
+        let p = Self.displayPoint(x: t.x, y: t.y, bounds: bounds)
         enqueue(t, p, muteGeneration: mute.generation,
                 streamGeneration: expectedGeneration, isActive: isActive)
+    }
+
+    /// Inverse of the 16-bit normalization used by the phone for TOUCH (0...65535 across bounds).
+    /// Kept as a pure function so both directions share one definition and vector tests (P3-3).
+    static func displayPoint(x: Int, y: Int, bounds: CGRect) -> CGPoint {
+        CGPoint(x: bounds.minX + Double(x) / 65535 * bounds.width,
+                y: bounds.minY + Double(y) / 65535 * bounds.height)
     }
 
     /// Synchronously publishes the active stream/display generation. Any TOUCH already queued

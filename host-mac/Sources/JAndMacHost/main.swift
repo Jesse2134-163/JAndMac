@@ -63,7 +63,7 @@ case "display":
     let config = Config.parse(rest)
     guard config.width > 0, config.height > 0 else { fail("usage: jandmac display --width W --height H [--dpi D] [--hidpi|--no-hidpi] [--scale S]") }
     let display = VirtualDisplay(name: config.name, hiDPI: config.hiDPI, scale: config.scale)
-    guard display.create(widthPx: config.width, heightPx: config.height, dpi: config.dpi) else { exit(1) }
+    guard display.create(widthPx: config.width, heightPx: config.height, dpi: config.dpi, fps: config.fps) else { exit(1) }
     Log.info("display ready; drag a window onto it. Ctrl+C removes it.")
     onSignals { DispatchQueue.main.sync { display.destroy() } }
     CFRunLoopRun()
@@ -96,8 +96,9 @@ case "request-permissions":
     exit(0)
 
 case "set-mode": // internal: VirtualDisplay runs this in a child process
-    guard rest.count == 4, let id = UInt32(rest[0]), let w = Int(rest[1]), let h = Int(rest[2]) else { exit(2) }
-    exit(VirtualDisplay.setMode(displayID: id, pointW: w, pointH: h, hiDPI: rest[3] == "1"))
+    guard rest.count == 4 || rest.count == 5, let id = UInt32(rest[0]), let w = Int(rest[1]), let h = Int(rest[2]) else { exit(2) }
+    let refresh = rest.count == 5 ? (Double(rest[4]) ?? 60) : 60
+    exit(VirtualDisplay.setMode(displayID: id, pointW: w, pointH: h, hiDPI: rest[3] == "1", refreshRate: refresh))
 
 default:
     print("""

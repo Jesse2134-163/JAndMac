@@ -29,8 +29,9 @@ final class VirtualDisplay {
         self.scale = scale
     }
 
-    /// Creates the display sized for the phone. Returns false if the private API is unavailable.
-    func create(widthPx: Int, heightPx: Int, dpi: Int) -> Bool {
+    /// Creates the display sized for the phone at the negotiated stream refresh rate (P2-1).
+    /// Returns false if the private API is unavailable.
+    func create(widthPx: Int, heightPx: Int, dpi: Int, fps: Int) -> Bool {
         guard NSClassFromString("CGVirtualDisplay") != nil else {
             Log.error("CGVirtualDisplay class not found: private API changed on this macOS")
             return false
@@ -50,7 +51,7 @@ final class VirtualDisplay {
             }
             display = vd
             displayID = vd.displayID
-            guard apply(widthPx: widthPx, heightPx: heightPx) else { destroy(); return false }
+            guard apply(widthPx: widthPx, heightPx: heightPx, fps: fps) else { destroy(); return false }
             if waitUntilOnline() { return true }
         }
         destroy()
@@ -85,24 +86,26 @@ final class VirtualDisplay {
         return vd
     }
 
-    /// Switches to the portrait/landscape (or new) size. Falls back to destroy+recreate.
-    func resize(widthPx: Int, heightPx: Int, dpi: Int) -> Bool {
-        if apply(widthPx: widthPx, heightPx: heightPx), waitUntilOnline() { return true }
+    /// Switches to the portrait/landscape (or new) size, keeping the negotiated refresh rate (P2-1).
+    /// Falls back to destroy+recreate.
+    func resize(widthPx: Int, heightPx: Int, dpi: Int, fps: Int) -> Bool {
+        if apply(widthPx: widthPx, heightPx: heightPx, fps: fps), waitUntilOnline() { return true }
         Log.info("applySettings failed on resize; recreating display")
         destroy()
-        return create(widthPx: widthPx, heightPx: heightPx, dpi: dpi)
+        return create(widthPx: widthPx, heightPx: heightPx, dpi: dpi, fps: fps)
     }
 
     /// The display object survives phone reconnects; before streaming from it again, make sure
-    /// macOS actually lists it at the pending mode. A failed create attempt used to leave the
-    /// object half-registered, and the next HELLO silently skipped setup and started a stream
-    /// against a display that was never online. Healthy case returns instantly.
-    func ensureOnline(widthPx: Int, heightPx: Int, dpi: Int) -> Bool {
+    /// macOS actually lists it at the pending mode (and refresh rate). A failed create attempt
+    /// used to leave the object half-registered, and the next HELLO silently skipped setup and
+    /// started a stream against a display that was never online. Healthy case returns instantly.
+    func ensureOnline(widthPx: Int, heightPx: Int, dpi: Int, fps: Int) -> Bool {
         if isListedAtPendingMode() { return true }
-        Log.info("reused virtual display \(displayID) is not online yet; waiting, then recreating")
+        Log.info("reused virtual display \(displayID) is not online at the pending mode; re-applying settings, then recreating if needed")
+        if apply(widthPx: widthPx, heightPx: heightPx, fps: fps), waitUntilOnline() { return true }
         if waitUntilOnline() { return true }
         destroy()
-        return create(widthPx: widthPx, heightPx: heightPx, dpi: dpi)
+        return create(widthPx: widthPx, heightPx: heightPx, dpi: dpi, fps: fps)
     }
 
     private func isListedAtPendingMode() -> Bool {
@@ -111,7 +114,8 @@ final class VirtualDisplay {
         var count: UInt32 = 0
         CGGetActiveDisplayList(16, &ids, &count)
         guard ids.prefix(Int(count)).contains(displayID) else { return false }
-        guard let m = currentMode(), let want = pendingMode, m.pointW == want.w, m.pointH == want.h else { return false }
+        guard let m = currentMode(), let want = pendingMode, m.pointW == want.w, m.pointH == want.h,
+              abs(m.refreshRate - pendingRefreshRate) < 0.5 else { return false }
         return true
     }
 
@@ -122,13 +126,13 @@ final class VirtualDisplay {
         displayID = 0
     }
 
-    /// Current pixel and point size as macOS reports it.
-    func currentMode() -> (pixelW: Int, pixelH: Int, pointW: Int, pointH: Int)? {
+    /// Current pixel and point size and refresh rate as macOS reports it.
+    func currentMode() -> (pixelW: Int, pixelH: Int, pointW: Int, pointH: Int, refreshRate: Double)? {
         guard displayID != 0, let m = CGDisplayCopyDisplayMode(displayID) else { return nil }
-        return (m.pixelWidth, m.pixelHeight, m.width, m.height)
+        return (m.pixelWidth, m.pixelHeight, m.width, m.height, m.refreshRate)
     }
 
-    private func apply(widthPx: Int, heightPx: Int) -> Bool {
+    private func apply(widthPx: Int, heightPx: Int, fps: Int) -> Bool {
         guard let display else { return false }
         let s = CGVirtualDisplaySettings()
         s.hiDPI = hiDPI ? 1 : 0
@@ -137,14 +141,29 @@ final class VirtualDisplay {
         let h = Int((Double(heightPx) / divisor).rounded())
         // Only the requested orientation: with both listed, macOS keeps the old one on rotation
         // and refuses to switch for a while (CGError 1001). Rotation re-applies settings.
-        s.modes = [CGVirtualDisplayMode(width: UInt(w), height: UInt(h), refreshRate: 60)]
-        guard display.apply(s) else { return false }
-        Log.info("virtual display \(displayID) mode requested \(w)x\(h) pt (hiDPI=\(hiDPI), phone \(widthPx)x\(heightPx) px)")
+        // P2-1: register the mode at the negotiated stream fps instead of a hardcoded 60 Hz; if
+        // macOS rejects that refresh rate, fall back to 60 Hz instead of failing the session.
+        let requested = Double(max(1, fps))
+        s.modes = [CGVirtualDisplayMode(width: UInt(w), height: UInt(h), refreshRate: requested)]
+        var applied = display.apply(s)
+        var refresh = requested
+        if !applied, requested != 60 {
+            s.modes = [CGVirtualDisplayMode(width: UInt(w), height: UInt(h), refreshRate: 60)]
+            applied = display.apply(s)
+            refresh = 60
+            if applied {
+                Log.info("virtual display \(displayID) rejected \(Int(requested.rounded())) Hz; falling back to 60 Hz")
+            }
+        }
+        guard applied else { return false }
+        Log.info("virtual display \(displayID) mode requested \(w)x\(h) pt @ \(Int(refresh.rounded())) Hz (requested \(Int(requested.rounded())) Hz, hiDPI=\(hiDPI), phone \(widthPx)x\(heightPx) px)")
         pendingMode = (w, h)
+        pendingRefreshRate = refresh
         return true
     }
 
     private var pendingMode: (w: Int, h: Int)?
+    private var pendingRefreshRate: Double = 60
 
     /// Makes sure the exact mode (point size + HiDPI-ness) is active. macOS sometimes picks the 1x
     /// duplicate the first time it sees this display. Switching modes from THIS process leaves its
@@ -157,25 +176,34 @@ final class VirtualDisplay {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        p.arguments = ["set-mode", "\(displayID)", "\(want.w)", "\(want.h)", hiDPI ? "1" : "0"]
+        p.arguments = ["set-mode", "\(displayID)", "\(want.w)", "\(want.h)", hiDPI ? "1" : "0",
+                       String(format: "%.2f", pendingRefreshRate)]
         do { try p.run() } catch { Log.error("set-mode: \(error)"); return false }
         p.waitUntilExit()
         return p.terminationStatus == 0
     }
 
     /// Child-process side of selectMode(). Returns the process exit code.
-    static func setMode(displayID: CGDirectDisplayID, pointW: Int, pointH: Int, hiDPI: Bool) -> Int32 {
+    static func setMode(displayID: CGDirectDisplayID, pointW: Int, pointH: Int, hiDPI: Bool,
+                        refreshRate: Double = 60) -> Int32 {
         for _ in 0..<40 {
             let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
             let all = CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode] ?? []
             let factor = hiDPI ? 2 : 1
-            if let mode = all.first(where: { $0.width == pointW && $0.height == pointH && $0.pixelWidth == pointW * factor }) {
+            let sizeMatches = all.filter { $0.width == pointW && $0.height == pointH && $0.pixelWidth == pointW * factor }
+            // Prefer the mode at the negotiated refresh rate (P2-1); tolerate macOS rounding
+            // (e.g. 59.94 vs 60) and fall back to any size-matching mode if it was not offered.
+            let mode = sizeMatches.first(where: { abs($0.refreshRate - refreshRate) < 0.5 }) ?? sizeMatches.first
+            if let mode {
                 var config: CGDisplayConfigRef?
                 guard CGBeginDisplayConfiguration(&config) == .success else { return 1 }
                 CGConfigureDisplayWithDisplayMode(config, displayID, mode, nil)
                 // .permanently: macOS remembers this mode for the display's fixed IDs next time.
                 let r = CGCompleteDisplayConfiguration(config, .permanently)
-                if r == .success { Log.info("set-mode: \(pointW)x\(pointH) pt hiDPI=\(hiDPI) applied") ; return 0 }
+                if r == .success {
+                    Log.info("set-mode: \(pointW)x\(pointH) pt hiDPI=\(hiDPI) refresh \(Int(mode.refreshRate.rounded())) Hz (requested \(Int(refreshRate.rounded())) Hz) applied")
+                    return 0
+                }
             }
             usleep(50_000)
         }
@@ -201,7 +229,7 @@ final class VirtualDisplay {
                 // to make this loop re-run set-mode every ~150 ms until the 4 s timeout.
                 if selectMode() {
                     if let m = currentMode(), m.pointW == pendingMode?.w, m.pointH == pendingMode?.h {
-                        Log.info("virtual display \(displayID) online: \(m.pixelW)x\(m.pixelH) px, \(m.pointW)x\(m.pointH) pt")
+                        Log.info("virtual display \(displayID) online: \(m.pixelW)x\(m.pixelH) px, \(m.pointW)x\(m.pointH) pt, \(Int(m.refreshRate.rounded())) Hz (requested \(Int(pendingRefreshRate.rounded())) Hz)")
                     } else {
                         Log.info("virtual display \(displayID) online: mode applied by set-mode helper")
                     }

@@ -55,6 +55,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var cursorPopup: PopupWindow
     private lateinit var connection: Connection
     private lateinit var decoder: VideoDecoder
+    private lateinit var touchSender: TouchSender
     private var started = false
     private var sentSize = 0 to 0
     private var streamSize = 0 to 0
@@ -121,7 +122,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             credentials = store,
             onRetryExhausted = { epoch, sessionID -> onRetryExhausted(epoch, sessionID) },
         )
-        view.setOnTouchListener(TouchSender { if (connection.isStreamStarted()) connection.send(it) })
+        touchSender = TouchSender { if (connection.isStreamStarted()) connection.send(it) }
+        view.setOnTouchListener(touchSender)
         Log.i(Protocol.TAG, "started, port $port")
     }
 
@@ -138,6 +140,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         destroyed = true
         if (::cursorPopup.isInitialized && cursorPopup.isShowing) cursorPopup.dismiss()
         // stop() joins the reader thread: no connection thread can read the Token afterwards.
+        if (::touchSender.isInitialized) touchSender.release()
         if (::connection.isInitialized) connection.stop()
         if (::decoder.isInitialized) decoder.release()
         credentialStore?.zeroize()
@@ -316,7 +319,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun applyCursor(state: CursorState) {
         shownCursor = state
         if (!state.visible || videoWidth <= 0 || videoHeight <= 0) {
-            cursorView.visibility = View.INVISIBLE
+            hideCursorView()
             return
         }
         // Normalized coordinates are relative to the video rectangle, not the letterboxed window.
@@ -341,10 +344,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * Hides the pointer and tears down its PopupWindow (P3-2) so no invisible overlay window
+     * outlives the visible state; [applyCursor] re-shows the window on the next visible CURSOR.
+     * After a Surface rebuild the Host re-sends the current CURSOR in response to the keyframe
+     * request, so a static pointer becomes visible again without mouse movement (P1-5).
+     */
+    private fun hideCursorView() {
+        cursorView.visibility = View.INVISIBLE
+        if (cursorPopup.isShowing) cursorPopup.dismiss()
+    }
+
     private fun hideCursorNow() {
         pendingCursor.set(CursorState.HIDDEN)
         shownCursor = CursorState.HIDDEN
-        cursorView.visibility = View.INVISIBLE
+        hideCursorView()
     }
 
     private fun screenInfo(): ScreenInfo {

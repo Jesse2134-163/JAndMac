@@ -21,6 +21,22 @@ final class CursorTracker {
     private var onChange: ((CursorState) -> Void)?
     private var lightShape = false
     private var pollCount = 0
+    private let pointerProvider: () -> CGPoint
+
+    /// Defaults to the live Quartz pointer; injectable so tests can control pointer movement.
+    init(pointerProvider: @escaping () -> CGPoint = CursorTracker.systemPointer) {
+        self.pointerProvider = pointerProvider
+    }
+
+    static func systemPointer() -> CGPoint {
+        CGEvent(source: nil)?.location ?? CGPoint(x: -1_000_000, y: -1_000_000)
+    }
+
+    /// Normalizes a 0...1 fraction to 0...65535 with round-half-away-from-zero (P3-3). The Android
+    /// touch path uses the same scale and rounding (`TouchSender.normalizeTouchCoordinate`).
+    static func normalizedU16(_ fraction: Double) -> UInt16 {
+        UInt16(Swift.min(65535, Swift.max(0, Int((fraction * 65535).rounded()))))
+    }
 
     func start(bounds: CGRect, onChange: @escaping (CursorState) -> Void) {
         queue.async { [self] in
@@ -49,10 +65,20 @@ final class CursorTracker {
         }
     }
 
+    /// Re-emits the current pointer state immediately even when it has not changed since the last
+    /// poll (P1-5). The phone asks for a keyframe when its Surface is rebuilt (e.g. returning from
+    /// the background); without this a static pointer would stay hidden until the mouse moved.
+    func forceSend() {
+        queue.async { [self] in
+            last = nil
+            poll()
+        }
+    }
+
     private func poll() {
         guard let change = onChange else { return }
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let location = CGEvent(source: nil)?.location ?? CGPoint(x: -1_000_000, y: -1_000_000)
+        let location = pointerProvider()
         let inside = location.x >= bounds.minX && location.x < bounds.maxX &&
                      location.y >= bounds.minY && location.y < bounds.maxY
         var state = CursorState(visible: false, shape: lightShape ? Self.shapeArrowLight : Self.shapeArrow, x: 0, y: 0)
@@ -64,9 +90,8 @@ final class CursorTracker {
             if pollCount % 8 == 0, let luma = luminanceProvider?(nx, ny) {
                 if lightShape ? luma > 0.58 : luma < 0.42 { lightShape.toggle() }
             }
-            let x = UInt16(Swift.min(65535, Swift.max(0, Int((nx * 65535).rounded()))))
-            let y = UInt16(Swift.min(65535, Swift.max(0, Int((ny * 65535).rounded()))))
-            state = CursorState(visible: true, shape: lightShape ? Self.shapeArrowLight : Self.shapeArrow, x: x, y: y)
+            state = CursorState(visible: true, shape: lightShape ? Self.shapeArrowLight : Self.shapeArrow,
+                                x: Self.normalizedU16(nx), y: Self.normalizedU16(ny))
         }
         if state != last {
             last = state
