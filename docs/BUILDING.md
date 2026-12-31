@@ -78,7 +78,7 @@ cd client-android && source ../scripts/env.sh && ./gradlew --no-daemon :app:test
 ```
 
 > 本机 SwiftPM manifest 编译需要 `--disable-sandbox`（`sandbox_apply: Operation not permitted`）。JUnit4 仅作为 `testImplementation` 依赖，不进入 APK runtime classpath。
-> 2026-12-31 实测基线：Host 94/94、GUI 127/127、Android 85/85，合计 306 用例全通过。
+> 2026-12-31 实测基线（`420fccd`）：Host 103/103、GUI 138/138、Android 86/86，合计 327 用例全通过。
 
 ### Host 构建细节
 
@@ -206,7 +206,7 @@ Host 端 `Session.startStream()` 为每个流创建：
 ## 6. GUI 结构与行为
 
 - `AppState`（主线程发布状态，后台串行队列处理阻塞任务）：阶段状态机 `idle → starting(步骤文案) → running → stopping → idle / failed`；阶段有递增 generation，取消启动/停止时后台任务在下一个检查点自行清理退出。
-- 设备检测：每 1.5 秒 `adb devices`（子进程带 `ADB_MDNS=0`，超时自动重试一次；同类错误日志每 60 秒最多一条）。未投屏时扫描失败会先 `adb kill-server` 重启卡死的 server 再重试（投屏运行中绝不杀 server——reverse 隧道活在 server 进程里）；恢复后记录一条“设备检测已恢复”。检测超时在日志中为橙色 warning（自愈型瞬时故障），红色 error 只用于真正的失败。新序列号查询一次 `getprop` / `wm size` / `wm density` 并缓存。运行中设备连续两次从列表消失会触发停止并清理。
+- 设备检测：每 1.5 秒 `adb devices`（子进程带 `ADB_MDNS=0`，超时重试一次；同类错误日志每 60 秒最多一条）。后台轮询**绝不**执行 `adb kill-server`：adb server 承载所有 reverse/forward 隧道，轮询杀 server 会切断外部会话（曾复现空闲 GUI 在 USB 视频负载下误断外部会话）。只有用户点击“重新检查”的显式刷新（且处于可启动阶段）在扫描失败后才允许重启，且必须经 `DeviceManager.serverUse` 确认安全：本机 27183 无 Host LISTEN（用 `lsof` 查询，避免探测连接干扰活动会话）、`adb forward --list` 为空、已知序列号的 `adb reverse --list` 为空（无缓存序列号时尝试不带 `-s` 的 `reverse --list`）；检测到活动会话/隧道或无法确认（命令超时/失败）一律跳过并在日志中说明。设备扫描在独立串行 `scanQueue` 上执行，8 秒级 adb 超时不会阻塞停止/清理与显示器刷新。恢复后记录一条“设备检测已恢复”。检测超时在日志中为橙色 warning，红色 error 只用于真正的失败。新序列号查询一次 `getprop` / `wm size` / `wm density` 并缓存。运行中设备连续两次从列表消失会触发停止并清理。
 - 建屏等待与手机耐心：手机端在收到 CONFIG 前读超时放宽到 30 s（收到 CONFIG 后收紧回 3 s）——Mac 注册虚拟屏最坏要 10-20 s，期间 socket 上无任何数据，旧的 3 s 读超时会在 Mac 就绪前掐断连接，导致“重连→重试”循环永不收敛（实测出现过 `virtual display did not reach the requested mode within 10 s` 反复失败）。等待超时日志会附带 CoreGraphics 当前的活动显示器清单，用于区分“挂起未注册”与“注册但模式不符”。
 - 启动顺序：Host 自检与权限检查 → 启动 `jandmac run` → `adb install -r` → `adb reverse tcp:27183 tcp:27183` → `am start -S -W -n dev.jandmac/.MainActivity --ei port 27183` → `running`。
 - 停止：`am force-stop dev.jandmac` → `adb reverse --remove tcp:27183` → 向 Host 发 SIGINT（等 4 秒，再 SIGTERM/SIGKILL）→ Host 收到信号后移除虚拟显示器并退出。
@@ -261,7 +261,9 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 
 > **历史记录（2026-12-29，OPPO OPD2413，Android 15，3392×2400）：** 已完成核心验证——光标子窗口在两个预设位置像素级对齐并可见、触摸经 `PopupWindow` 正常穿透注入（`input tap` 后 Mac 指针落在注入点）、虚拟屏一次性创建（不再有 set-mode 循环）、停止/退出清理干净。拖影的长时间人工观察、旋转/折叠等场景仍建议按清单复核。该记录的设备为 OPPO / Android 15；与下面当前探测设备（OnePlus / Android 16）不是同一环境，不能混为同一个验证结论。
 >
-> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。截至审计 E.1 修复（`029e2ea`），**M5-007B/C/D 三端 AUTH 与审计写路径/代际源码及自动化测试已完成**（Host 94/94、GUI 127/127、Android 85/85，见 §2），OPD2413 真机仅记录 `push → 删除 Token → ACK → 清理` 单项验证；重连场景 A–H、解码失败反馈、H.264 运行时回退、Android 状态 UI 与 60/90/120 FPS 实测仍待后续任务完成，真机全链路验收前不得宣称 V1 认证已通过平台验收。
+> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi。
+>
+> **M5-007D 真机验收记录（2026-12-31，OPD2413 序列号 `585f1ce9`，Android 16 / 2400×3392 / 420 dpi，macOS 26.7.3 Apple M1 Pro）：** 代码基线 `07795e4` + 验收修复 `f5a934d` + GUI 轮询修复 `420fccd`；部署 `/Applications/JAndMac.app` 内 Release Host（`JAndMac Local` 签名）与 Release APK；Host 经 responsibility-disclaim 子进程启动以获得 `JAndMac Host` TCC 归属（`doctor`: Screen Recording OK / Accessibility OK），Android 侧由 `adb reverse tcp:27183` 接入，脚本驱动原始 TCP 客户端与真机。**通过：** T-01 正常认证 + v3 会话（ACK 写回、Token 文件即刻删除、`AUTH_OK`→虚拟屏→`SESSION_ONLINE`、`CONFIG hevc 3392x2400@60`、硬件低延迟解码器正常）；T-06/T-07 重放与超时；T-13（无 Token 不发起连接、未 `DELIVERED` 拒绝认证且无副作用）；T-14/T-21（force-stop 后 2.10s 新 Token 复用同一虚拟屏，10s 宽限到期销毁）；T-15/场景 C（Host SIGKILL 后设备 0 次自动重连、虚拟屏随进程消失、新 Host+新 Token 上线）与 D（SIGINT 退出码 0、虚拟屏移除）；场景 E（错误 Token×3 作废、第 4 次正确 Token 仍拒）；G（30.1s `AUTH_TOKEN_EXPIRED`）；F/T-20/T-24 Android 侧（恰好 3 次连接、2 次 1s 退避、写 `.jandmac-session.retry-exhausted` 仅含 `sessionID`）；O1–O11 与 T-16 向量 13/13（含修复后的 O3/O4/O8 回 `ERROR(UNEXPECTED_MESSAGE 0x0012)` 并关闭、T-18 对端 RST 后 Host 存活并可继续认证）；日志明文 Token 全变体扫描 0 命中；E.1 硬件复核（`cursor msgs/s` 非零、`0 write failures / 0 control drops / 0 frame drops / write backlog 0`、旋转 `RESIZE`×2 + `CONFIG`×3 无断连、竖屏点击中心后指针落于虚拟屏中心 `(-600,848)`）。**首轮发现并在 `f5a934d` 修复的缺陷：** ① T-18 对端 RST 致 Host 被 SIGPIPE 杀死（未检查 `setsockopt` 返回且无进程级忽略）；② O3/O4/O8 认证后缺少消息顺序状态机（现为 `awaitingHello → awaitingConfig → streaming`，并回 `ERROR 0x0012` 后关闭；Android `RESIZE` 后清除 `streamStarted` 并在下一 `CONFIG` 前不发送 `TOUCH`）。**本轮未执行：** T-12（GUI 10s ACK 超时清理）、T-23（GUI `.starting`→`.running` 时机）、T-24 GUI 侧轮询/重发（当前环境无 UI 脚本权限，仅 GUI 单测 138/138 覆盖）；10 分钟以上长稳与 60/90/120 FPS 实测（归 M5-010）。**环境观察（已修复）：** 首轮曾复现空闲 GUI 每 1.5s `adb devices` 轮询在 USB 视频负载下超时并执行 `adb kill-server`，切断外部 `adb reverse` 会话（GUI 自身会话期间不重启）。后续在 GUI 轮询修复中处理：后台轮询不再重启 adb server，显式“重新检查”仅在确认无活动会话/隧道时重启（见 §6 设备检测）；修复后真机 3×35 s 空闲 GUI + 外部会话复测无断连、adb server PID 不变（`420fccd`，11 项 GUI 单测覆盖该策略）。真机全链路发布验收仍待 M5-010 汇总。
 
 1. **设备连接**：`adb devices` 显示 `device`；GUI 左侧出现机型、Android 版本、分辨率与 DPI。
 2. **首次授权**：点“请求权限”，确认系统设置中 `JAndMac Host` 同时拥有屏幕录制与辅助功能；必要时重开 GUI/重新开始投屏。

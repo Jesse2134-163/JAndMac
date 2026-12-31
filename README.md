@@ -145,7 +145,7 @@ V1 正式基线为 v3 且 `capabilities & 1 != 0`，Host 关闭视频光标并�
 **尚未验证 / 待重测：**
 
 - 鼠标拖影的长时间人工观察、旋转/折叠等 RESIZE 场景、扩展 / 镜像切换与多显示器重排。
-- 已实现源码但待真机全链路验收（M5-007D / M5-010）：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量、审计 E.1 有界合并写队列 / 写超时 / TOUCH-RESIZE 代际与统一 bounds（自动化基线：Host 94/94、GUI 127/127、Android 85/85，2026-12-31）。仅 OPD2413 上 `push → 删除 Token → ACK → 清理` 单项有记录，重连场景 A–H、日志无明文 Token 扫描与高负载写队列 / 旋转输入实测仍待执行。
+- 已实现并在 OPD2413 完成真机验收主体（M5-007D，2026-12-31，基线 `420fccd`）：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量、认证后消息顺序状态机、审计 E.1 有界合并写队列 / 写超时 / TOUCH-RESIZE 代际与统一 bounds（自动化基线：Host 103/103、GUI 138/138、Android 86/86，合计 327 用例）。实测通过：T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、场景 C/D/E/F(Android 侧)/G、O1–O11/T-16 向量 13/13、日志无明文 Token 扫描、E.1 光标/触摸/旋转与写队列指标（0 写失败/丢弃/积压）。首轮发现的 T-18 对端 RST 致 Host SIGPIPE 崩溃与 O3/O4/O8 顺序校验缺口已在 `f5a934d` 修复并复验；首轮观察到的空闲 GUI 轮询误杀 adb server 问题已在 `420fccd` 修复（后台轮询绝不重启共享 adb server，显式刷新仅在确认无活动 Host/隧道时重启）并真机复测。仍余：T-12/T-23/T-24 的 GUI 交互侧（仅 GUI 单测覆盖）与 10 分钟长稳 / 60·90·120 FPS 实测（M5-010）。
 - 待实施 V1 项：HEVC→H.264 创建/运行时回退与 Android 解码失败反馈（M5-009）、会话状态机/异常恢复与 Android 最小状态 UI（M5-008）、审计 P1-5 Surface 重建光标、P2-1 虚拟屏刷新率 60Hz 硬编码、P2-6 Android 稳态严格校验。详见 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` 与 `DEVELOPMENT_PLAN.md` M5-007D～M5-010。
 - 按 `docs/BUILDING.md` 中的真机验证清单与 V1 平台基线继续确认。
 

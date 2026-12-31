@@ -1,14 +1,14 @@
 # JAndMac 架构说明（V1 基线）
 
-**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `029e2ea`）
-**代码基线：** Git `main` 提交 `029e2ea`（含文档基线同步与审计 E.1 写路径/代际修复）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 94/94、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 全量验收仍待完成，不得据此宣称 V1 认证已通过平台验收。**
+**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `420fccd`）
+**代码基线：** Git `main` 提交 `420fccd`（含审计 E.1 写路径/代际修复、`f5a934d` 的进程级 SIGPIPE 防护与认证后消息顺序状态机，以及 `420fccd` 的 GUI adb 轮询重启策略修复：后台轮询绝不重启共享 adb server，显式刷新仅在确认无 Host 监听与隧道时重启）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 103/103、GUI 138/138、Android 86/86 全通过。**M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（O1–O11 向量 13/13、场景 C/D/E/F Android 侧/G、T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 硬件复核）；仍余 T-12/T-23/T-24 GUI 交互侧（仅 GUI 单测覆盖）与 10 分钟长稳，V1 平台验收待 M5-010 汇总，不得提前宣称通过。**
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **协议细节：** [`docs/PROTOCOL.md`](PROTOCOL.md)
 
 > **阅读说明**
 >
-> - **【现状】**：M5-007B-02 已完成双端协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`。M5-007C 已在 GUI 侧接入 **`GuiAuthSession`** + `HostProcess` 分离 stdout/stderr 管道：`SecRandomCopyBytes` 生成 32 字节 Token、stdin 管道首行交付、`TOKEN_LOADED` ACK 后才发 `DELIVERED`、10s 交付超时、30s TTL、`INVALIDATE` 生命周期、token-free 状态行解析（`AUTH_OK` ≠ `SESSION_ONLINE`，仅 `SESSION_ONLINE` 置 `.running`）与 generation/sessionID/attempt 隔离。M5-007D 已在 Android 侧接入 `SessionTokenFile`（0600 文件读取即删除、仅含 `sessionID` 的 ack）、`AndroidAuthState` + `Connection.kt` AUTH 首发与首条 Host 消息严格校验、`AUTH_RETRY_EXHAUSTED` 内部通知，并在 GUI/Host 侧接入 retry-exhausted 恢复与 stdout 身份标记；OPD2413 真机仅记录 `push → 删除 Token → ACK → 清理` 单项验证。**重连场景 A–H、Android 稳态严格校验（审计 P2-6）与全链路平台验收仍待完成。**
-> - **【V1 目标】**：M0-003 已决策、仍在实施或验收中的要求（M5-007D 真机场景 A–H 与日志 Token 扫描、审计 E.1 写队列有界化 / 写超时 / TOUCH-RESIZE 代际与 bounds 统一的真机验证、P1-5 Surface 重建光标、P2-1 虚拟屏刷新率、P2-6 Android 稳态严格校验、M5-008 状态机/恢复与 Android 状态 UI、M5-009 编解码回退、M5-010 平台验收）。
+> - **【现状】**：M5-007B-02 已完成双端协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`。M5-007C 已在 GUI 侧接入 **`GuiAuthSession`** + `HostProcess` 分离 stdout/stderr 管道：`SecRandomCopyBytes` 生成 32 字节 Token、stdin 管道首行交付、`TOKEN_LOADED` ACK 后才发 `DELIVERED`、10s 交付超时、30s TTL、`INVALIDATE` 生命周期、token-free 状态行解析（`AUTH_OK` ≠ `SESSION_ONLINE`，仅 `SESSION_ONLINE` 置 `.running`）与 generation/sessionID/attempt 隔离。M5-007D 已在 Android 侧接入 `SessionTokenFile`（0600 文件读取即删除、仅含 `sessionID` 的 ack）、`AndroidAuthState` + `Connection.kt` AUTH 首发与首条 Host 消息严格校验、`AUTH_RETRY_EXHAUSTED` 内部通知，并在 GUI/Host 侧接入 retry-exhausted 恢复与 stdout 身份标记；2026-12-31 OPD2413 验收轮补齐 Host 进程级 SIGPIPE 防护、`setsockopt` 返回值检查与认证后消息顺序状态机，Android 发送 `RESIZE` 后清除 `streamStarted` 直到下一 `CONFIG` 再发送 `TOUCH`。**场景 C/D/E/F(Android 侧)/G、O1–O11/T-16、T-01/T-06/T-13–T-15/T-18/T-21/T-24(Android 侧)、日志零 Token 与 E.1 写队列/光标/触摸/旋转硬件复核均已实测通过；T-12/T-23/T-24 的 GUI 交互侧仅 GUI 单测覆盖，Android 稳态严格校验（审计 P2-6）与 M5-010 汇总验收仍待完成。**
+> - **【V1 目标】**：M0-003 已决策、仍在实施或验收中的要求（T-12/T-23/T-24 GUI 交互侧确认与 10 分钟长稳、P1-5 Surface 重建光标、P2-1 虚拟屏刷新率、P2-6 Android 稳态严格校验、M5-008 状态机/恢复与 Android 状态 UI、M5-009 编解码回退、M5-010 平台验收）。
 > - 本文件不替代逐项源码审计（见 [`IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md) 与 [`architecture/CURSOR_INPUT_FPS_AUDIT.md`](architecture/CURSOR_INPUT_FPS_AUDIT.md)），只说明架构、边界、数据流与目标约束。
 
 ---
@@ -166,12 +166,12 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 
 - Host 仅绑定 `127.0.0.1`，避免局域网直接访问（保留）。
 - GUI 启动前检查 `adb devices` 中存在 `device`（已授权）状态的设备，并安装/启动自身 APK。
-- **应用层认证已接入（M5-007B/C/D 源码）**：Host `Server.swift` + `AuthGate.swift` 在 `accept` 后强制先完成 `AUTH`，未认证连接不能发送 `HELLO`/`TOUCH`/`RESIZE` 触发虚拟屏创建、采集编码或输入注入；`adb` 授权只说明设备被允许调试，不等于连接端身份可信。无 Token 的独立 best-effort 调试模式不属于 V1 正式支持路径。M5-007D 真机场景 A–H 验收仍待完成。
+- **应用层认证已接入（M5-007B/C/D 源码）**：Host `Server.swift` + `AuthGate.swift` 在 `accept` 后强制先完成 `AUTH`，未认证连接不能发送 `HELLO`/`TOUCH`/`RESIZE` 触发虚拟屏创建、采集编码或输入注入；`adb` 授权只说明设备被允许调试，不等于连接端身份可信。无 Token 的独立 best-effort 调试模式不属于 V1 正式支持路径。M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（残余 GUI 交互项与长稳见 §11）。
 - 连接层严格校验：`Server.swift` 已通过 `parseIncoming` 接入 §7 严格校验；Android `Connection.kt` 对认证前的首条 Host 消息调用 `parseHostMessage` 严格校验，但稳态入站仍为手写解析（审计 P2-6 待修）。`Protocol.swift` / `Protocol.kt` 的双端 AUTH/ERROR 编解码与分帧测试均已通过。
 
-### 6.2 每会话随机 Token + AUTH（【三端源码已实现】；M5-007D 真机验收待完成）
+### 6.2 每会话随机 Token + AUTH（【三端源码已实现】；M5-007D 真机验收主体已完成，残余 GUI 交互项与长稳待 M5-010 前确认）
 
-> **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺，不存在未认证降级通道；不修改 ADR-0001 已 Accepted 的决策正文。三端连接层均已接入 AUTH 与 v3 严格校验（Android 稳态入站严格校验除外，见 P2-6）；在 M5-007D 真机场景 A–H 验收完成前，不得宣称 V1 平台认证已通过验收。
+> **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺，不存在未认证降级通道；不修改 ADR-0001 已 Accepted 的决策正文。三端连接层均已接入 AUTH 与 v3 严格校验（Android 稳态入站严格校验除外，见 P2-6）；在 M5-010 汇总验收前，不得宣称 V1 平台认证已通过验收。
 
 - 每次 GUI 投屏会话生成新的 32 字节（256 bit）随机 token（CSPRNG）；Token 生命周期状态（`Created / Delivered / Authenticating / Authenticated / Invalidated`）与转换以 `docs/PROTOCOL.md` §5.2、§5.2.1 为准。
 - 认证成功前 Host 不得调用任何会产生副作用的 `Session` 逻辑（建屏、采集、编码、输入）；**认证成功后** Token 才被消费（`Authenticated`）并绑定到该 TCP 连接，其他连接不可复用。
@@ -180,7 +180,7 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 - Token 不进入普通日志、错误消息、`ps` 可见的普通命令行参数、不受限制的环境变量或持久化配置；Android 断线或认证失败后立即停止使用旧 Token，进入 `Reconnecting` 等待 GUI 生成并安全下发新 Token，确认取得后才能发起新的 `AUTH` 连接；交付或重连超时进入 `Error` 并显示明确错误。
 - USB token 认证只解决 V1 USB 回环控制面授权，不等于 Wi-Fi 安全；Wi-Fi（M6/V1.5）仍需独立的配对、密钥交换、加密与完整性保护。
 
-### 6.3 Token 引导流程（【三端源码已实现】；真机验证待 M5-007D）
+### 6.3 Token 引导流程（【三端源码已实现】；OPD2413 真机主链路已验证，残余 GUI 交互项待确认）
 
 > 本小节是对“不得未经分析直接把 Token 暴露在普通命令行参数或日志中”的设计回应；具体实现方式可在 M5-007 中按同等或更强安全性调整，但不得降低要求。
 >
@@ -314,8 +314,8 @@ Android VideoDecoder:
 - 历史差距清单见 [`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md) §3–§4 与 [`docs/IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md)（均为带日期快照）；当前源码级问题清单见 [`architecture/CURSOR_INPUT_FPS_AUDIT.md`](architecture/CURSOR_INPUT_FPS_AUDIT.md)（P0-1/P1-1 已修，P3-1 已由本次文档基线同步解决，其余待修）。
 - 计划任务与状态（详见 `DEVELOPMENT_PLAN.md`）：
   - **M5-007A/B/C**：DONE（设计冻结、协议与 AUTH 核心、GUI Token 安全交付与三端编排，源码与自动化测试完成）。
-  - **M5-007D**：源码 DONE，OPD2413 真机场景 A–H 与日志 Token 扫描待验收。
+  - **M5-007D**：源码 DONE；OPD2413 真机验收主体完成（2026-12-31，首轮 4 项缺陷 `f5a934d` 修复并复验：T-18 SIGPIPE、O3/O4/O8 顺序状态机；空闲 GUI 轮询误杀 adb server 问题 `420fccd` 修复）；残余 T-12/T-23/T-24 GUI 交互侧（仅 GUI 单测）与 10 分钟长稳待 M5-010 前确认。
   - **M5-008**：会话状态机与异常恢复（SCK/虚拟屏/编码器失败传播、代际标识、有界重试、控制队列有界、Android 生命周期与状态 UI、睡眠唤醒实测）。
   - **M5-009**：编解码回退与能力校验（HEVC→H.264 创建/运行时回退、解码失败反馈、目标尺寸/基础能力校验）。
   - **M5-010**：V1 平台基线验收与文档收尾（macOS 26.x Apple Silicon + Android 16 OPD2413 全链路/稳定性/1-4-8 小时记录）。
-- **建议顺序：** M5-007D 真机验收（含审计 E.1 修复的真机复核）→ 审计 E.2（P1-5 + P3-2 / P2-1 / P2-6 + P3-3）→ M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）。历史依赖关系见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §12。
+- **建议顺序：** M5-007D 残余 GUI 交互确认（可选，可与 E.2 并行）→ 审计 E.2（P1-5 + P3-2 / P2-1 / P2-6 + P3-3）→ M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）。历史依赖关系见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §12。
