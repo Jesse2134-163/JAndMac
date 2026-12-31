@@ -1,7 +1,7 @@
 # JAndMac 协议规范（V1 线协议基线）
 
-**状态：** V1 线协议规范（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `420fccd`）
-**对应代码基线：** Git `main` 提交 `420fccd`（含审计 E.1 写路径/代际修复、M5-007D 验收修复 `f5a934d`：进程级 SIGPIPE 防护、认证后消息顺序状态机 O3/O4/O8、Android RESIZE 后触摸门控，以及 `420fccd` 的 GUI adb 轮询重启策略修复）。M5-007B/C/D 三端源码均已实现 AUTH/ERROR 与严格校验；自动化基线 Host 103/103、GUI 138/138、Android 86/86 全通过。**M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（O1–O11/T-16 向量 13/13、场景 C/D/E/F Android 侧/G、T-01/T-06/T-13/T-14/T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 硬件复核）；仍余 T-12/T-23/T-24 的 GUI 交互侧（仅 GUI 单测覆盖）、Android 稳态入站严格校验与 CONFIG 协商解析（审计 P2-6）、解码失败反馈与 HEVC→H.264 运行时回退（M5-009），V1 发布验收待 M5-010 汇总。**
+**状态：** V1 线协议规范（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `355a32c`）
+**对应代码基线：** Git `main` 提交 `355a32c`（含审计 E.1 写路径/代际修复、M5-007D 验收修复 `f5a934d`、GUI adb 轮询重启策略修复 `420fccd`，以及审计 E.2：Android 全量入站统一严格 `parseHostMessage` + 严格分帧、双端坐标归一化统一、光标 `forceSend()`/PopupWindow `dismiss()`、虚拟屏刷新率跟随协商 fps、触控 MOVE 合并与尾随补发）。M5-007B/C/D 三端源码均已实现 AUTH/ERROR 与严格校验；自动化基线 Host 106/106、GUI 138/138、Android 104/104（348 用例）全通过。**M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（O1–O11/T-16 向量 13/13、场景 C/D/E/F Android 侧/G、T-01/T-06/T-13/T-14/T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 硬件复核）；仍余 T-12/T-23/T-24 的 GUI 交互侧（仅 GUI 单测覆盖）、审计 P2-2/P2-4/P2-5 协议/行为扩展评估、解码失败反馈与 HEVC→H.264 运行时回退（M5-009），V1 发布验收待 M5-010 汇总。**
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
 **M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）
@@ -10,12 +10,12 @@
 >
 > 本文件区分两种内容：
 >
-> - **【已实现】**：当前代码基线（`f77cced`）中 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Session.swift` / `Connection.kt` / `GuiAuthSession.swift` / `AndroidAuthState.kt` 已经具备的行为（以自动化测试为证据）。
-> - **【V1 目标/待验收】**：M0-003 已决策、但仍待确认或尚未实现的要求（M5-007D 残余 GUI 交互项 T-12/T-23/T-24 GUI 侧与 10 分钟长稳、Android 稳态严格校验与 CONFIG 协商解析 P2-6、解码失败反馈与运行时回退 M5-009、会话状态机与队列有界化 M5-008）。
+> - **【已实现】**：当前代码基线（`355a32c`）中 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Session.swift` / `Connection.kt` / `GuiAuthSession.swift` / `AndroidAuthState.kt` 已经具备的行为（以自动化测试为证据）。
+> - **【V1 目标/待验收】**：M0-003 已决策、但仍待确认或尚未实现的要求（M5-007D 残余 GUI 交互项 T-12/T-23/T-24 GUI 侧与 10 分钟长稳、审计 P2-2/P2-4/P2-5 协议/行为扩展评估、解码失败反馈与运行时回退 M5-009、会话状态机与队列有界化 M5-008）。
 > - **双端协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已完成并有自动化测试。
 > - **Host 侧 AUTH 已启用（M5-007B-03）**：`Server.swift` + `AuthGate.swift` 已强制 AUTH（从 stdin 管道读取 32B Token 首行与 `DELIVERED`/`INVALIDATE` 控制行；唯一认证槽、常数时间比较、5s 绝对 deadline、跨连接 3 次失败作废、30s TTL、认证成功即消费并绑定连接、认证前不调用 `Session` / 不建屏 / 不采集 / 不创建编码器 / 不处理输入）。
 > - **GUI ↔ Host Token 交付已启用（M5-007C）**：`gui-mac` 使用 `SecRandomCopyBytes` 生成 32 字节 Token（不落日志/配置/argv/env），通过继承 stdin 管道首行写入 64 hex；只在收到当前 Host 实例/attempt 的 `TOKEN_LOADED` ACK 后才写 `DELIVERED`；解析 Host stdout 的 token-free 状态行（`AUTH_OK` 只进入 authenticated，`SESSION_ONLINE` 才设置 `.running`）；10s 交付超时、30s TTL、`INVALIDATE` 生命周期与 generation/attempt 隔离已实现。
-> - **Android 侧 AUTH 已接入（M5-007D 源码）**：`SessionTokenFile.kt` 读取即删除并写仅含 `sessionID` 的 ack，`AndroidAuthState.kt` + `Connection.kt` 以 `AUTH` 首发并在首条 Host 消息上执行严格 v3 校验以确认认证，支持 `AUTH_RETRY_EXHAUSTED` 内部通知；GUI 侧已接入 ACK 门控与有界重发。**2026-12-31 OPD2413 验收轮已实测通过场景 C/D/E/F(Android 侧)/G、O1–O11/T-16 向量 13/13、T-01/T-06/T-13–T-15/T-18/T-21/T-24(Android 侧)、日志零明文 Token 与 E.1 硬件复核（T-12/T-23/T-24 GUI 交互侧仅 GUI 单测覆盖，10 分钟长稳归 M5-010）；稳态入站严格校验与按协商解析 CONFIG 仍待 P2-6。不得据此宣称 V1 平台认证已通过 M5-010 汇总验收。**
+> - **Android 侧 AUTH 已接入（M5-007D 源码）**：`SessionTokenFile.kt` 读取即删除并写仅含 `sessionID` 的 ack，`AndroidAuthState.kt` + `Connection.kt` 以 `AUTH` 首发并在首条 Host 消息上执行严格 v3 校验以确认认证，支持 `AUTH_RETRY_EXHAUSTED` 内部通知；GUI 侧已接入 ACK 门控与有界重发。**2026-12-31 OPD2413 验收轮已实测通过场景 C/D/E/F(Android 侧)/G、O1–O11/T-16 向量 13/13、T-01/T-06/T-13–T-15/T-18/T-21/T-24(Android 侧)、日志零明文 Token 与 E.1 硬件复核（T-12/T-23/T-24 GUI 交互侧仅 GUI 单测覆盖，10 分钟长稳归 M5-010）；稳态入站已由审计 E.2（`355a32c`）统一接入严格 `parseHostMessage` 与严格分帧（`CONFIG` 按 V3 固定布局校验），正常会话真机复验无拒收/断连。不得据此宣称 V1 平台认证已通过 M5-010 汇总验收。**
 >
 > 阅读或实现时不得把【V1 目标/待验收】当作已通过平台验收的能力，也不得未经任务授权直接修改源码。
 
@@ -66,7 +66,7 @@ V1 引入 `AUTH` 作为 v3 会话的强制首步（§6.1、§5.2）：
 
 - **v3 连接路径：** Android v3 连接后先完成 `AUTH`；认证成功后发送 `HELLO`（`version = 3`）。Host 仅在认证通过后接受 v3 `HELLO`，并以 v3 布局发送 `CONFIG`。Android v3 只把已成功完成 `AUTH` 握手的 Host 视为 v3 对端；如果 `AUTH` 被拒绝、连接关闭或收到错误，必须报告认证/版本错误并停止重试，不得进入 `CONFIG` 解析。
 - **旧客户端（v1/v2）：** V1 正式产品不再提供兼容路径；Host 纯协议层严格按 v3 解析 `HELLO` 与 `CONFIG`，`version != 3` 返回 `UNSUPPORTED_VERSION`，无未认证调试/降级通道。
-- **旧 Host：** 历史旧 Host 不认识 `AUTH` 类型，收到 `AUTH` 会报未知类型并断开（或直接关闭连接）。Android v3 必须把这种情况视为“Host 不支持 v3/V1”，显示明确错误，**不得**尝试用 v1/v2 布局继续解析。当前 `Connection.kt` 的稳态入站仍按本地 `VERSION=3` 判断 `CONFIG` 布局，这是待修复缺陷（审计 P2-6），不是目标行为（纯协议层已提供严格 v3 解析函数，尚需在稳态路径接入）。
+- **旧 Host：** 历史旧 Host 不认识 `AUTH` 类型，收到 `AUTH` 会报未知类型并断开（或直接关闭连接）。Android v3 必须把这种情况视为“Host 不支持 v3/V1”，显示明确错误，**不得**尝试用 v1/v2 布局继续解析。Android `Connection.kt` 自审计 E.2（`355a32c`）起对全部入站消息（首条与稳态 `CONFIG`/`FRAME`/`CURSOR`/`PONG`/`BYE`/`ERROR`）统一走严格 `parseHostMessage` 与严格分帧（`readFrameStrict`），`CONFIG` 按 V3 布局校验（`HELLO.version = 3`，Host 仅 V3）；畸形消息终结连接且不重连。
 
 ### 3.2 版本号位置
 
@@ -122,7 +122,7 @@ u8  capabilities   能力位：bit0 = 独立光标覆盖层（CURSOR）
 - 载荷长度：**v3 精确 11 字节**；v2 历史路径为 11 字节（含 `capabilities`）；v1 历史路径为 10 字节（无 `capabilities`，Host 视为 0）。
 - 字段语义与约束（V1 严格校验目标见 §7）：`width/height ∈ 64...8192`，`dpi ∈ 72...1000`，`maxFps ∈ 1...240`，`codecMask ∈ {0x01, 0x02, 0x03}`（至少声明一种硬件解码能力，未知位为 0），`capabilities` 仅允许 `bit0`（其余位为 0）。
 - V1 能力范围：`HELLO` 只上报像素尺寸、DPI、最大帧率、硬件解码 codec 掩码与光标能力位。完整的解码 profile/level 能力库、设备型号/Android 版本等字段延后到 V1.5/M6；V1 通过目标分辨率/基础编码能力校验与运行时失败反馈（`ERROR` + H.264 回退）处理设备差异（见 `docs/ARCHITECTURE.md` §8）。
-- **实现状态（`f77cced`）**：`Protocol.swift` / `Protocol.kt` 已按 v3 严格解析 `HELLO`（精确 11 字节、全字段范围、拒绝尾随字节，`version != 3` 返回 `UNSUPPORTED_VERSION`）；CONFIG 仅按 v3 布局解析。Host `Server.swift` 已通过 `parseIncoming` 接入严格校验，Android `Connection.kt` 首条 Host 消息经 `parseHostMessage` 严格校验；Android 稳态入站严格解析仍待审计 P2-6。
+- **实现状态（`355a32c`）**：`Protocol.swift` / `Protocol.kt` 已按 v3 严格解析 `HELLO`（精确 11 字节、全字段范围、拒绝尾随字节，`version != 3` 返回 `UNSUPPORTED_VERSION`）；CONFIG 仅按 v3 布局解析。Host `Server.swift` 已通过 `parseIncoming` 接入严格校验；Android `Connection.kt` 全部入站消息（首条与稳态）经 `parseHostMessage` 与 `readFrameStrict` 严格校验，畸形消息终结连接不重连。
 
 ### 5.2 `AUTH`（`0x06`，A→H）【三端源码已实现（M5-007B/C/D）；真机场景 A–H 验收待 M5-007D】
 
@@ -341,7 +341,7 @@ Android                      TCP 连接                      Host
 | 流已启动（收到 `CONFIG`） | `PING`、`RESIZE`、`TOUCH`、`KEYFRAME_REQUEST`、`ERROR` | 任意新 `HELLO` 视为协议错误 |
 | 关闭中 / 已关闭 | 不再处理；丢弃/关闭 | 清理连接资源与回调；Token 是否失效按 §5.2（认证失败后关闭当前连接在累计 < 3 次时不作废 Token；认证成功后断开/停止/结束才立即失效） |
 
-- 当前连接层实现（`420fccd`）：Host `Server.swift` + `AuthGate.swift` 已强制 AUTH 并通过 `parseIncoming` 执行严格校验，认证前不进入 `Session`（不会接受 `TOUCH`/`RESIZE`）；认证后由连接级状态机 `awaitingHello → awaitingConfig → streaming` 按上表强制顺序：未 HELLO 时只允许 `HELLO`/`PING`，未收到 `CONFIG` 时 `TOUCH`/`KEYFRAME_REQUEST` 回 `ERROR(UNEXPECTED_MESSAGE 0x0012)`，收到 `CONFIG` 后（`send` 检测 `0x81`）进入 `streaming`，重复 `HELLO` 回 `0x0012`；改变尺寸的 `RESIZE` 使流回到 `awaitingConfig` 等待下一帧 `CONFIG`，同尺寸 `RESIZE` 为空操作；违规时先刷出 `ERROR` 帧再关闭连接。Android `Connection.kt` 已 AUTH 首发并对首条 Host 消息执行 `parseHostMessage` 严格校验，发送 `RESIZE` 时清除 `streamStarted` 并在下一 `CONFIG` 到达前不发送 `TOUCH`；稳态入站仍为手写解析（审计 P2-6）。上表顺序矩阵已在连接层落地并于 2026-12-31 OPD2413 验收轮实测通过；T-12/T-23/T-24 的 GUI 交互侧仅由 GUI 单测覆盖。
+- 当前连接层实现（`355a32c`）：Host `Server.swift` + `AuthGate.swift` 已强制 AUTH 并通过 `parseIncoming` 执行严格校验，认证前不进入 `Session`（不会接受 `TOUCH`/`RESIZE`）；认证后由连接级状态机 `awaitingHello → awaitingConfig → streaming` 按上表强制顺序：未 HELLO 时只允许 `HELLO`/`PING`，未收到 `CONFIG` 时 `TOUCH`/`KEYFRAME_REQUEST` 回 `ERROR(UNEXPECTED_MESSAGE 0x0012)`，收到 `CONFIG` 后（`send` 检测 `0x81`）进入 `streaming`，重复 `HELLO` 回 `0x0012`；改变尺寸的 `RESIZE` 使流回到 `awaitingConfig` 等待下一帧 `CONFIG`，同尺寸 `RESIZE` 为空操作；违规时先刷出 `ERROR` 帧再关闭连接。Android `Connection.kt` 已 AUTH 首发，自审计 E.2（`355a32c`）起全部入站消息（首条与稳态）统一经严格 `parseHostMessage` 与 `readFrameStrict` 校验（`CONFIG` 按 V3 固定布局），畸形消息终结连接且不重连；发送 `RESIZE` 时清除 `streamStarted` 并在下一 `CONFIG` 到达前不发送 `TOUCH`。上表顺序矩阵已在连接层落地并于 2026-12-31 OPD2413 验收轮实测通过；T-12/T-23/T-24 的 GUI 交互侧仅由 GUI 单测覆盖。
 
 ### 6.3 超时与保活（现状与目标）
 
@@ -414,17 +414,21 @@ V1 必须对每条入站消息实施以下校验；任一项不满足即视为�
 
 ---
 
-## 11. 当前实现与 V1 目标差异清单（Git `f77cced`，2026-12-31）
+## 11. 当前实现与 V1 目标差异清单（Git `355a32c`，2026-12-31）
 
 | 项目 | 当前实现 | V1 目标（本规范） | 处理任务（计划） |
 |---|---|---|---|
-| `AUTH` / `ERROR` 编解码与连接层认证 | **三端源码已实现**（35B AUTH / 4+M ERROR；Host `AuthGate` 强制认证与顺序状态机、GUI stdin 交付与 ACK、Android AUTH 首发与 retry-exhausted 通知；Token 生命周期/跨 TCP 失败计数/并发拒绝见 §5.2 / §5.2.1），自动化 327 用例通过 | 认证前无副作用；重连场景 C/D/E/F(Android 侧)/G、T-01/T-06/T-13–T-15/T-18/T-21/T-24(Android 侧)、O1–O11/T-16 与日志无明文 Token 扫描已于 2026-12-31 OPD2413 实测通过；T-12/T-23/T-24 GUI 交互侧与 10 分钟长稳待在 M5-010 前补充确认 | M5-007D 主体完成（`f5a934d`）；残余 GUI 交互项与 M5-010 汇总 |
-| 严格校验与分帧 | **双端协议层与 Host 连接层已实现**（§7 字段/长度/尾随字节校验、5 字节头与 16 MiB 分帧 + 自动化测试；Android 首条 Host 消息经 `parseHostMessage` 严格校验）；Android 稳态入站仍为手写解析 | §7 全量校验 + 测试向量在 Android 稳态路径生效 | 审计 P2-6 |
-| CONFIG 布局协商 | Android 稳态仍按本地 `VERSION=3` 判断；旧 Host 不兼容 | §3.1：按协商版本/布局；不支持明确拒绝 | 审计 P2-6 |
+| `AUTH` / `ERROR` 编解码与连接层认证 | **三端源码已实现**（35B AUTH / 4+M ERROR；Host `AuthGate` 强制认证与顺序状态机、GUI stdin 交付与 ACK、Android AUTH 首发与 retry-exhausted 通知；Token 生命周期/跨 TCP 失败计数/并发拒绝见 §5.2 / §5.2.1），自动化 348 用例通过 | 认证前无副作用；重连场景 C/D/E/F(Android 侧)/G、T-01/T-06/T-13–T-15/T-18/T-21/T-24(Android 侧)、O1–O11/T-16 与日志无明文 Token 扫描已于 2026-12-31 OPD2413 实测通过；T-12/T-23/T-24 GUI 交互侧与 10 分钟长稳待在 M5-010 前补充确认 | M5-007D 主体完成（`f5a934d`）；残余 GUI 交互项与 M5-010 汇总 |
+| 严格校验与分帧 | **三端已实现**（§7 字段/长度/尾随字节校验、5 字节头与 16 MiB 分帧 + 自动化测试；Android 全部入站消息经严格 `parseHostMessage` + `readFrameStrict`，畸形稳态消息终结连接且不重连（审计 E.2，`355a32c`）；真机正常会话复验无拒收/断连） | §7 全量校验 + 测试向量在 Android 全部入站路径生效 | 审计 P2-6 已完成（`355a32c`） |
+| CONFIG 布局协商 | Android `HELLO.version = 3`、Host 仅 V3，`CONFIG` 经 `parseHostMessage` 按 V3 固定布局与 Annex B 参数集校验；不支持版本/旧 Host 明确拒绝，不降级 | §3.1：按协商版本/布局；不支持明确拒绝 | 审计 P2-6 已完成（`355a32c`）；多版本协商不在 V1 范围 |
 | 解码失败反馈 | configure 失败静默；onError 本地重建同一配置 | `ERROR` 反馈 + Host H.264 回退/终止（§8） | M5-009 |
 | HEVC 运行时回退 | 创建失败直接 BYE；运行失败仅请求关键帧 | 有界重建并尝试 H.264（§8） | M5-009 |
 | 编码器/采集/显示器失败 | 见 ARCHITECTURE §8.1，当前多处只记日志 | 检测→停流→清理→通知 GUI/Android；有界重试一次 | M5-008 |
 | 控制消息写队列 | 审计 E.1 源码已修：高优先级控制 32 / 低优先级 16 有界 FIFO、CURSOR 单槽合并、FRAME 单槽、client fd `SO_SNDTIMEO=2s`、断线丢弃旧代际待写；真机高负载/背压待验 | 有界/合并，隔离慢客户端与阻塞写；真机验证写延迟与队列堆积 | 实机复核（E.1 源码已修） |
+| CURSOR 重发与生命周期 | 审计 E.2 已修（`355a32c`）：手机 `KEYFRAME_REQUEST` 时 `CursorTracker.forceSend()` 重发静止光标；光标不可见时 `PopupWindow.dismiss()`、可见时 `showAtLocation`；OPD2413 真机验证（HOME 后窗口消失、回前台重发/重现） | 后台/旋转/Surface 重建后光标状态正确、窗口无残留 | 已完成（E.2，`355a32c`） |
+| 虚拟屏刷新率与高刷 | 审计 E.2 已修（`355a32c`）：`CGVirtualDisplayMode.refreshRate` 跟随协商 fps，`set-mode` 保留刷新率、被拒回退 60 Hz 并记日志；OPD2413 60/90/120 Hz 全链路实测通过；**自动码率公式/上限未提高**（待全画幅运动吞吐实测） | 90/120 FPS 目标与高刷一致；在实测前不得盲目提高自动码率 | 已完成（E.2，`355a32c`）；全运动吞吐与码率决策归 M5-010 |
+| 触控 MOVE 节流 | 审计 E.2 已修（`355a32c`）：8 ms 窗口内仅保留最新 MOVE，UP/CANCEL/指针切换前补发尾随 MOVE；短滑/长滑终点真机实测 7/7 精确到位 | 高采样率下不丢终点、轨迹平滑 | 已完成（E.2，`355a32c`） |
+| 双端坐标归一化 | 审计 E.2 统一为四舍五入（round-half-up）并补双端向量测试（`normalizedU16` / `normalizeTouchCoordinate` / `displayPoint`）；bounds 单一来源 | 单一真源/一致取整 | 已完成（E.2，`355a32c`） |
 
 > 计划任务编号对应 `DEVELOPMENT_PLAN.md` 的 M5-007D / M5-008 / M5-009 与 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md`。
 
@@ -434,4 +438,4 @@ V1 必须对每条入站消息实施以下校验；任一项不满足即视为�
 
 - 本文件是 JAndMac **线协议的唯一详细规范**；`SPEC.md §7` 保留需求级摘要并指向本文件；`README.md`、`docs/BUILDING.md` 中的协议段落仅为摘要，与本文冲突时以本文与 `SPEC.md` 为准。
 - 任何协议格式/兼容性变更必须：先更新本文件与测试向量、记录 ADR、同步 `SPEC.md` 与两端实现；不得静默改变线上行为（`AGENTS.md` Rule 8）。
-- 原 `35ae202` 代码注释中的 “Wire protocol v2” 漂移已在 M5-007B-02 修正为 v3；AUTH/ERROR 编解码、严格校验、分帧与测试向量已在 M5-007B/C/D 三端实现并通过 Swift XCTest / Android JUnit4 自动化测试（327 用例）；M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（`f5a934d`，GUI 轮询修复 `420fccd`），残余 GUI 交互项与长稳在 M5-010 前确认。
+- 原 `35ae202` 代码注释中的 “Wire protocol v2” 漂移已在 M5-007B-02 修正为 v3；AUTH/ERROR 编解码、严格校验、分帧与测试向量已在 M5-007B/C/D 三端实现并通过 Swift XCTest / Android JUnit4 自动化测试（348 用例）；M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（`f5a934d`，GUI 轮询修复 `420fccd`），审计 E.2 修复（`355a32c`）已由自动化测试与 OPD2413 探针验证（60/90/120 Hz 刷新率、光标重发/dismiss、触控短滑终点、正常会话严格入站无拒收）；残余 GUI 交互项与长稳在 M5-010 前确认。

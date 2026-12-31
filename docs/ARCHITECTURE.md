@@ -1,14 +1,14 @@
 # JAndMac 架构说明（V1 基线）
 
-**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `420fccd`）
-**代码基线：** Git `main` 提交 `420fccd`（含审计 E.1 写路径/代际修复、`f5a934d` 的进程级 SIGPIPE 防护与认证后消息顺序状态机，以及 `420fccd` 的 GUI adb 轮询重启策略修复：后台轮询绝不重启共享 adb server，显式刷新仅在确认无 Host 监听与隧道时重启）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 103/103、GUI 138/138、Android 86/86 全通过。**M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（O1–O11 向量 13/13、场景 C/D/E/F Android 侧/G、T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 硬件复核）；仍余 T-12/T-23/T-24 GUI 交互侧（仅 GUI 单测覆盖）与 10 分钟长稳，V1 平台验收待 M5-010 汇总，不得提前宣称通过。**
+**状态：** 当前实现架构 + V1 目标架构约束（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `355a32c`）
+**代码基线：** Git `main` 提交 `355a32c`（含审计 E.1 写路径/代际修复、`f5a934d` 的进程级 SIGPIPE 防护与认证后消息顺序状态机、`420fccd` 的 GUI adb 轮询重启策略修复，以及审计 E.2：`P1-5/P3-2` 光标 `forceSend()` 与 PopupWindow `dismiss()`、`P2-1` 虚拟屏刷新率跟随协商 fps、`P2-6/P3-3` Android 全量入站严格解析与坐标归一化统一、`P2-3` 触控 MOVE 合并与尾随补发）。三端 M5-007 认证源码均已落地：Host `AuthGate` 强制 AUTH、GUI Token 安全交付与状态机、Android Token 文件读取/ACK 与 AUTH 首发；自动化基线 Host 106/106、GUI 138/138、Android 104/104（348 用例）全通过。**M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（O1–O11 向量 13/13、场景 C/D/E/F Android 侧/G、T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 硬件复核与 E.2 探针：60/90/120 Hz 会话刷新、静态光标重发 + PopupWindow dismiss、短滑终点精度）；仍余 T-12/T-23/T-24 GUI 交互侧（仅 GUI 单测覆盖）、审计 P2-2/P2-4/P2-5 扩展评估与 10 分钟长稳，V1 平台验收待 M5-010 汇总，不得提前宣称通过。**
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **协议细节：** [`docs/PROTOCOL.md`](PROTOCOL.md)
 
 > **阅读说明**
 >
-> - **【现状】**：M5-007B-02 已完成双端协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`。M5-007C 已在 GUI 侧接入 **`GuiAuthSession`** + `HostProcess` 分离 stdout/stderr 管道：`SecRandomCopyBytes` 生成 32 字节 Token、stdin 管道首行交付、`TOKEN_LOADED` ACK 后才发 `DELIVERED`、10s 交付超时、30s TTL、`INVALIDATE` 生命周期、token-free 状态行解析（`AUTH_OK` ≠ `SESSION_ONLINE`，仅 `SESSION_ONLINE` 置 `.running`）与 generation/sessionID/attempt 隔离。M5-007D 已在 Android 侧接入 `SessionTokenFile`（0600 文件读取即删除、仅含 `sessionID` 的 ack）、`AndroidAuthState` + `Connection.kt` AUTH 首发与首条 Host 消息严格校验、`AUTH_RETRY_EXHAUSTED` 内部通知，并在 GUI/Host 侧接入 retry-exhausted 恢复与 stdout 身份标记；2026-12-31 OPD2413 验收轮补齐 Host 进程级 SIGPIPE 防护、`setsockopt` 返回值检查与认证后消息顺序状态机，Android 发送 `RESIZE` 后清除 `streamStarted` 直到下一 `CONFIG` 再发送 `TOUCH`。**场景 C/D/E/F(Android 侧)/G、O1–O11/T-16、T-01/T-06/T-13–T-15/T-18/T-21/T-24(Android 侧)、日志零 Token 与 E.1 写队列/光标/触摸/旋转硬件复核均已实测通过；T-12/T-23/T-24 的 GUI 交互侧仅 GUI 单测覆盖，Android 稳态严格校验（审计 P2-6）与 M5-010 汇总验收仍待完成。**
-> - **【V1 目标】**：M0-003 已决策、仍在实施或验收中的要求（T-12/T-23/T-24 GUI 交互侧确认与 10 分钟长稳、P1-5 Surface 重建光标、P2-1 虚拟屏刷新率、P2-6 Android 稳态严格校验、M5-008 状态机/恢复与 Android 状态 UI、M5-009 编解码回退、M5-010 平台验收）。
+> - **【现状】**：M5-007B-02 已完成双端协议层（`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与分帧测试）；M5-007B-03 已在 Host 侧接入 **`AuthGate`**（`Server.swift`/`Session.swift`/`main.swift` + `AuthGate.swift`/`TokenInputReader.swift`）：TCP accept 后强制先完成 AUTH，成功后才允许进入 Session；AUTH 前不创建虚拟显示器/采集/编码器/输入副作用；Token 经 stdin 管道首行与控制行管理，含 5s 绝对认证超时、3 次跨连接失败作废、30s TTL、认证槽与 `AUTH_IN_PROGRESS`。M5-007C 已在 GUI 侧接入 **`GuiAuthSession`** + `HostProcess` 分离 stdout/stderr 管道：`SecRandomCopyBytes` 生成 32 字节 Token、stdin 管道首行交付、`TOKEN_LOADED` ACK 后才发 `DELIVERED`、10s 交付超时、30s TTL、`INVALIDATE` 生命周期、token-free 状态行解析（`AUTH_OK` ≠ `SESSION_ONLINE`，仅 `SESSION_ONLINE` 置 `.running`）与 generation/sessionID/attempt 隔离。M5-007D 已在 Android 侧接入 `SessionTokenFile`（0600 文件读取即删除、仅含 `sessionID` 的 ack）、`AndroidAuthState` + `Connection.kt` AUTH 首发与入站严格校验、`AUTH_RETRY_EXHAUSTED` 内部通知，并在 GUI/Host 侧接入 retry-exhausted 恢复与 stdout 身份标记；2026-12-31 OPD2413 验收轮补齐 Host 进程级 SIGPIPE 防护、`setsockopt` 返回值检查与认证后消息顺序状态机，Android 发送 `RESIZE` 后清除 `streamStarted` 直到下一 `CONFIG` 再发送 `TOUCH`；审计 E.2（`355a32c`）补齐 Android 稳态入站严格 `parseHostMessage` + 严格分帧、双端坐标归一化统一、光标 `forceSend()`/PopupWindow `dismiss()`、虚拟屏刷新率跟随协商 fps（60/90/120 Hz 实测）与触控 MOVE 合并/尾随补发。**场景 C/D/E/F(Android 侧)/G、O1–O11/T-16、T-01/T-06/T-13–T-15/T-18/T-21/T-24(Android 侧)、日志零 Token 与 E.1 写队列/光标/触摸/旋转硬件复核均已实测通过，E.2 变更已由自动化测试（348 用例）与 OPD2413 探针验证；T-12/T-23/T-24 的 GUI 交互侧仅 GUI 单测覆盖，审计 P2-2/P2-4/P2-5 扩展评估与 M5-010 汇总验收仍待完成。**
+> - **【V1 目标】**：M0-003 已决策、仍在实施或验收中的要求（T-12/T-23/T-24 GUI 交互侧确认与 10 分钟长稳、审计 P2-2/P2-4/P2-5 协议/行为扩展评估、M5-008 状态机/恢复与 Android 状态 UI、M5-009 编解码回退、M5-010 平台验收）。
 > - 本文件不替代逐项源码审计（见 [`IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md) 与 [`architecture/CURSOR_INPUT_FPS_AUDIT.md`](architecture/CURSOR_INPUT_FPS_AUDIT.md)），只说明架构、边界、数据流与目标约束。
 
 ---
@@ -79,11 +79,11 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 |---|---|---|
 | 入口 / CLI | `main.swift`、`Config.swift` | 子命令 `run / display / selftest / doctor / request-permissions / set-mode`；CLI 默认 `--port 27183`、`--codec auto`、`--fps 60`、`--bitrate 0`（自动）、`--hidpi`、`--scale 2.0`、`--no-input`、`--mirror`；`--wifi` 与非 `127.0.0.1` 的 `--bind` 明确报未实现 |
 | `Session` | `Session.swift` | 接收 `Server` 回调，用串行 `queue` 编排：`hello`、`resize`、建屏/复用、`startStream`/`stopStream`、编码器/采集启动、`clientDisconnected` 10 s 宽限销毁、`shutdown` |
-| `VirtualDisplay` | `VirtualDisplay.swift` | 通过 Objective-C runtime 使用 `CGVirtualDisplay` 私有类；固定身份 `vendor 0x4A44 / model 1 / serial 1`；`maxPixels` 2× 余量、10 s 等待、首次失败重建、`ensureOnline`；`terminationHandler` 当前只记日志 |
+| `VirtualDisplay` | `VirtualDisplay.swift` | 通过 Objective-C runtime 使用 `CGVirtualDisplay` 私有类；固定身份 `vendor 0x4A44 / model 1 / serial 1`；`maxPixels` 2× 余量、10 s 等待、首次失败重建、`ensureOnline`；`CGVirtualDisplayMode.refreshRate` 跟随协商 fps（`create/resize/ensureOnline/apply` 与 `set-mode` 可选第 5 参数），被拒时记日志并回退 60 Hz；`terminationHandler` 当前只记日志 |
 | `Capturer` | `Capturer.swift` | `SCStream` 仅采集虚拟显示器（按 `displayID` 过滤），输出 NV12、`queueDepth = 2`；提供每帧回调、亮度采样 `luminance(nx:ny:)`、`redeliverLast()`；`didStopWithError` 当前只记日志 |
 | `Encoder` | `Encoder.swift` | `VTCompressionSession` 硬件编码器，HEVC/H.264，低延迟优先，失败仅降级到同 codec 非低延迟；无 B 帧、2 s GOP；自动码率 `0.18 × w × h × fps` clamp 12–80 Mbps，支持手动码率；输出 Annex B 访问单元 + 参数集；创建/运行失败回调当前不触发 H.264 回退 |
 | `FrameGate`（在 `Session.swift`） | `Session.swift` | 单帧在途 + 单 pending 槽位：编码/写 socket 期间新帧只覆盖 pending；统计 `captured/encoded/coalesced` |
-| `CursorTracker` / `CursorView` 对应 Host 逻辑 | `CursorTracker.swift`、`Session.swift` | 8 ms 轮询指针位置，按虚拟屏 bounds 归一化发 `CURSOR`；约 16 Hz 采样指针附近亮度带滞回切换深浅箭头 |
+| `CursorTracker` / `CursorView` 对应 Host 逻辑 | `CursorTracker.swift`、`Session.swift` | 8 ms 轮询指针位置，按虚拟屏 bounds 归一化（四舍五入 `normalizedU16`）发 `CURSOR`；手机 `KEYFRAME_REQUEST` 时 `forceSend()` 清去重并重发当前状态（含静止指针）；约 16 Hz 采样指针附近亮度带滞回切换深浅箭头 |
 | `InputInjector` | `InputInjector.swift` | 在 Host 侧识别单击/双击/长按右击/拖动/双指滚动并注入 `CGEvent`；布局变化后 1.5 s 静音触摸 |
 | `Server` | `Server.swift` | POSIX TCP，仅绑定 `127.0.0.1:27183`，单客户端；接受后读线程按 5 字节头分帧并回调 `Session`；所有写经一个串行 `writeQueue`（控制消息与视频帧不交错）；3 s `SO_RCVTIMEO`；16 MiB 上限 |
 | `Protocol.swift` | `Protocol.swift` | 5 字节头消息编解码；v1/v2/v3 `HELLO`/`CONFIG` 布局；`FRAME`、`PONG`、`BYE`、`CURSOR` 构造；`parseIncoming` 解析客户端消息 |
@@ -92,11 +92,11 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 
 | 组件 | 文件 | 职责 |
 |---|---|---|
-| `MainActivity` | `MainActivity.kt` | 全屏 `SurfaceView` + 光标 `PopupWindow`；保持亮屏、隐藏系统栏；`surfaceCreated` 启动 `Connection`，`surfaceDestroyed` 仅解绑 Surface，`onDestroy` 停连接/释放解码器；`onConfigurationChanged` 与 `surfaceChanged` 300 ms 防抖后发 `RESIZE`；无连接状态 UI |
-| `Connection` | `Connection.kt` | 连接 `127.0.0.1:port`（默认 27183）；读线程分帧解析 `CONFIG/FRAME/CURSOR/PONG/BYE`；单线程写 `PING`（每 1 s）与 `TOUCH/RESIZE/KEYFRAME_REQUEST`；失败 1 s 后重连；读到 `CONFIG` 前 30 s 超时、之后 3 s |
+| `MainActivity` | `MainActivity.kt` | 全屏 `SurfaceView` + 光标 `PopupWindow`；保持亮屏、隐藏系统栏；`surfaceCreated` 启动 `Connection`，`surfaceDestroyed` 仅解绑 Surface 并隐藏光标（不可见时 `PopupWindow.dismiss()`，可见时 `showAtLocation`），`onDestroy` 停连接/释放解码器；`onConfigurationChanged` 与 `surfaceChanged` 300 ms 防抖后发 `RESIZE`；无连接状态 UI |
+| `Connection` | `Connection.kt` | 连接 `127.0.0.1:port`（默认 27183）；读线程以 `readFrameStrict` 分帧、全部入站消息（首条与稳态 `CONFIG/FRAME/CURSOR/PONG/BYE/ERROR`）统一经严格 `parseHostMessage` 校验，畸形消息终结连接且不重连；单线程写 `PING`（每 1 s）与 `TOUCH/RESIZE/KEYFRAME_REQUEST`；失败 1 s 后重连；读到 `CONFIG` 前 30 s 超时、之后 3 s |
 | `Protocol.kt` | `Protocol.kt` | `VERSION = 3`、`MAX_MESSAGE = 16 MiB`；构造 `HELLO`（11 字节）、`RESIZE`、`TOUCH`、`KEYFRAME_REQUEST`、`PING`；`StreamConfig`、`CursorState` |
 | `VideoDecoder` | `VideoDecoder.kt` | `HandlerThread` 串行管理 codec 生命周期；硬件 + `FEATURE_LowLatency` 优先，配置失败回退标准模式；`Choreographer` 在下一个 vsync 上屏最新输出、丢弃旧输出；队列溢出丢到下一关键帧并请求关键帧；configure 失败静默、onError 用同一配置重建并请求关键帧 |
-| `TouchSender` | `TouchSender.kt` | `MotionEvent` → 归一化坐标（0..65535）；多指取仍按下手指的中点；最多每 8 ms 一条 `MOVE`；不识别手势 |
+| `TouchSender` | `TouchSender.kt` | `MotionEvent` → 归一化坐标（0..65535，与 Host 同为四舍五入）；多指取仍按下手指的中点；`MoveCoalescer` 在 8 ms 窗口内仅保留最新 `MOVE`，UP/CANCEL/指针切换前补发尾随 `MOVE`；不识别手势 |
 | `CursorView` | `CursorView.kt` | 独立 `PopupWindow` 绘制系统 `NSCursor.arrow` 位图（深/浅两版），不拦截触摸；按 `CONFIG` 的 pt 尺寸缩放，未知时回退 14×21 dp |
 
 ---
@@ -167,11 +167,11 @@ JAndMac 由三个可执行部分组成，通过一条 USB + TCP 链路协作：
 - Host 仅绑定 `127.0.0.1`，避免局域网直接访问（保留）。
 - GUI 启动前检查 `adb devices` 中存在 `device`（已授权）状态的设备，并安装/启动自身 APK。
 - **应用层认证已接入（M5-007B/C/D 源码）**：Host `Server.swift` + `AuthGate.swift` 在 `accept` 后强制先完成 `AUTH`，未认证连接不能发送 `HELLO`/`TOUCH`/`RESIZE` 触发虚拟屏创建、采集编码或输入注入；`adb` 授权只说明设备被允许调试，不等于连接端身份可信。无 Token 的独立 best-effort 调试模式不属于 V1 正式支持路径。M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 通过（残余 GUI 交互项与长稳见 §11）。
-- 连接层严格校验：`Server.swift` 已通过 `parseIncoming` 接入 §7 严格校验；Android `Connection.kt` 对认证前的首条 Host 消息调用 `parseHostMessage` 严格校验，但稳态入站仍为手写解析（审计 P2-6 待修）。`Protocol.swift` / `Protocol.kt` 的双端 AUTH/ERROR 编解码与分帧测试均已通过。
+- 连接层严格校验：`Server.swift` 已通过 `parseIncoming` 接入 §7 严格校验；Android `Connection.kt` 自审计 E.2（`355a32c`）起全部入站消息（首条与稳态）经 `parseHostMessage` 与 `readFrameStrict` 严格校验，畸形消息终结连接且不重连。`Protocol.swift` / `Protocol.kt` 的双端 AUTH/ERROR 编解码与分帧测试均已通过。
 
 ### 6.2 每会话随机 Token + AUTH（【三端源码已实现】；M5-007D 真机验收主体已完成，残余 GUI 交互项与长稳待 M5-010 前确认）
 
-> **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺，不存在未认证降级通道；不修改 ADR-0001 已 Accepted 的决策正文。三端连接层均已接入 AUTH 与 v3 严格校验（Android 稳态入站严格校验除外，见 P2-6）；在 M5-010 汇总验收前，不得宣称 V1 平台认证已通过验收。
+> **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺，不存在未认证降级通道；不修改 ADR-0001 已 Accepted 的决策正文。三端连接层均已接入 AUTH 与 v3 严格校验（含 Android 全部入站路径，审计 E.2 `355a32c`）；在 M5-010 汇总验收前，不得宣称 V1 平台认证已通过验收。
 
 - 每次 GUI 投屏会话生成新的 32 字节（256 bit）随机 token（CSPRNG）；Token 生命周期状态（`Created / Delivered / Authenticating / Authenticated / Invalidated`）与转换以 `docs/PROTOCOL.md` §5.2、§5.2.1 为准。
 - 认证成功前 Host 不得调用任何会产生副作用的 `Session` 逻辑（建屏、采集、编码、输入）；**认证成功后** Token 才被消费（`Authenticated`）并绑定到该 TCP 连接，其他连接不可复用。
@@ -311,11 +311,12 @@ Android VideoDecoder:
 
 ## 11. 已知差距与后续任务映射
 
-- 历史差距清单见 [`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md) §3–§4 与 [`docs/IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md)（均为带日期快照）；当前源码级问题清单见 [`architecture/CURSOR_INPUT_FPS_AUDIT.md`](architecture/CURSOR_INPUT_FPS_AUDIT.md)（P0-1/P1-1 已修，P3-1 已由本次文档基线同步解决，其余待修）。
+- 历史差距清单见 [`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md) §3–§4 与 [`docs/IMPLEMENTATION_GAP_REPORT.md`](IMPLEMENTATION_GAP_REPORT.md)（均为带日期快照）；当前源码级问题清单见 [`architecture/CURSOR_INPUT_FPS_AUDIT.md`](architecture/CURSOR_INPUT_FPS_AUDIT.md)（P0-1/P1-1、E.1、E.2 已修复，P3-1 已由文档基线同步解决；剩余 P2-2/P2-4/P2-5 为需要协议/行为决策的扩展项）。
 - 计划任务与状态（详见 `DEVELOPMENT_PLAN.md`）：
   - **M5-007A/B/C**：DONE（设计冻结、协议与 AUTH 核心、GUI Token 安全交付与三端编排，源码与自动化测试完成）。
   - **M5-007D**：源码 DONE；OPD2413 真机验收主体完成（2026-12-31，首轮 4 项缺陷 `f5a934d` 修复并复验：T-18 SIGPIPE、O3/O4/O8 顺序状态机；空闲 GUI 轮询误杀 adb server 问题 `420fccd` 修复）；残余 T-12/T-23/T-24 GUI 交互侧（仅 GUI 单测）与 10 分钟长稳待 M5-010 前确认。
+  - **审计 E.2**：DONE（`355a32c`）：P1-5/P3-2 光标 `forceSend()` 与 PopupWindow `dismiss()`、P2-1 虚拟屏刷新率跟随协商 fps（60/90/120 Hz 实测；自动码率未提高）、P2-6 Android 全量入站严格解析、P3-3 坐标归一化统一、P2-3 触控 MOVE 合并与尾随补发；Host 106/106、GUI 138/138、Android 104/104 并通过 OPD2413 探针。观察项（待后续评估）：Android `HELLO.maxFps` 取瞬时 `display.refreshRate` 导致 GUI 90/120 常协商为 60；既有 1.5 s 布局变化静音窗口可能吞掉会话首个手势。
   - **M5-008**：会话状态机与异常恢复（SCK/虚拟屏/编码器失败传播、代际标识、有界重试、控制队列有界、Android 生命周期与状态 UI、睡眠唤醒实测）。
   - **M5-009**：编解码回退与能力校验（HEVC→H.264 创建/运行时回退、解码失败反馈、目标尺寸/基础能力校验）。
-  - **M5-010**：V1 平台基线验收与文档收尾（macOS 26.x Apple Silicon + Android 16 OPD2413 全链路/稳定性/1-4-8 小时记录）。
-- **建议顺序：** M5-007D 残余 GUI 交互确认（可选，可与 E.2 并行）→ 审计 E.2（P1-5 + P3-2 / P2-1 / P2-6 + P3-3）→ M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）。历史依赖关系见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §12。
+  - **M5-010**：V1 平台基线验收与文档收尾（macOS 26.x Apple Silicon + Android 16 OPD2413 全链路/稳定性/1-4-8 小时记录，含全画幅运动 60/90/120 FPS 与码率决策）。
+- **建议顺序：** 审计 E.2 观察项与 P2-2/P2-4/P2-5 扩展评估（需单独决策）→ M5-008 → M5-009 → M5-010（均需单独确认后执行；不自动开始）；M5-007D 残余 GUI 交互确认（可选）可与上述并行。历史依赖关系见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §12。

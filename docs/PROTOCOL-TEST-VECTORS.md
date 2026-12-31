@@ -1,6 +1,6 @@
 # JAndMac 协议测试向量（V1 基线）
 
-**状态：** Git `main` `420fccd` 的测试向量与自动化覆盖（2026-12-31 实测：Host XCTest 103/103、GUI XCTest 138/138、Android JUnit4 86/86，合计 327 用例全通过）。M5-007B/C/D 三端 AUTH/ERROR、Host `AuthGate`、GUI Token 交付与状态机、Android Token 文件/AUTH 首发/retry-exhausted 通知均已落地并有自动化测试；Host 认证后消息顺序状态机（`awaitingHello/awaitingConfig/streaming`，O3/O4/O8）与 T-18 的进程级 SIGPIPE 防护已在 `f5a934d` 补齐。**M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 执行并通过（O1–O11/T-16 向量 13/13、T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 硬件复核）；仍余 T-12/T-23/T-24 的 GUI 交互侧仅由 GUI 单测覆盖，不得据此宣称 V1 平台认证已通过 M5-010 汇总验收。**
+**状态：** Git `main` `355a32c` 的测试向量与自动化覆盖（2026-12-31 实测：Host XCTest 106/106、GUI XCTest 138/138、Android JUnit4 104/104，合计 348 用例全通过）。M5-007B/C/D 三端 AUTH/ERROR、Host `AuthGate`、GUI Token 交付与状态机、Android Token 文件/AUTH 首发/retry-exhausted 通知均已落地并有自动化测试；Host 认证后消息顺序状态机（`awaitingHello/awaitingConfig/streaming`，O3/O4/O8）与 T-18 的进程级 SIGPIPE 防护已在 `f5a934d` 补齐；审计 E.2（`355a32c`）完成 Android 全量入站严格 `parseHostMessage` + 严格分帧（含 7 项稳态畸形消息拒绝用例）、双端坐标归一化向量与 `MoveCoalescer` 触控合并测试，以及 `CursorTracker.forceSend()`/`displayPoint` 用例。**M5-007D 真机验收主体已于 2026-12-31 在 OPD2413 执行并通过（O1–O11/T-16 向量 13/13、T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 硬件复核；E.2 探针：60/90/120 Hz 会话刷新、光标重发 + PopupWindow dismiss、短滑终点精度、正常会话严格入站无拒收）；仍余 T-12/T-23/T-24 的 GUI 交互侧仅由 GUI 单测覆盖，不得据此宣称 V1 平台认证已通过 M5-010 汇总验收。**
 **协议规范：** [`docs/PROTOCOL.md`](PROTOCOL.md)  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)  
 **实现设计与测试覆盖矩阵：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（§9 覆盖矩阵 T-01–T-25）
@@ -8,7 +8,7 @@
 > 说明：
 > - 所有十六进制字节按线上顺序书写，多字节整数为大端。
 > - 标注【已实现】的合法消息两端可以收发；`AUTH`/`ERROR` 已在 **M5-007B-02 双端协议层**实现（编解码/严格校验/分帧），M5-007B-03 起 **Host 侧 `Server`+`AuthGate` 已强制 AUTH**，M5-007C 起 **GUI 侧 Token 生成/stdin 交付/ACK/状态机已接入**，M5-007D 起 **Android Token 文件读取/ACK 与 `Connection.kt` AUTH 首发已接入**。
-> - 标注【拒绝】的向量已在双端协议层与 Host 连接层自动化测试中按预期拒绝（长度、字段范围、尾随字节、方向、UTF-8、分帧边界）；消息顺序/状态向量 O1–O11 已在 Host `AuthGate`/连接层顺序状态机与集成测试覆盖，并在 2026-12-31 OPD2413 验收轮对部署的 Release Host 实测 13/13 通过（O3/O4/O8 的缺陷在 `f5a934d` 修复后复验）；Android 稳态入站严格校验待审计 P2-6。
+> - 标注【拒绝】的向量已在双端协议层与 Host 连接层自动化测试中按预期拒绝（长度、字段范围、尾随字节、方向、UTF-8、分帧边界）；消息顺序/状态向量 O1–O11 已在 Host `AuthGate`/连接层顺序状态机与集成测试覆盖，并在 2026-12-31 OPD2413 验收轮对部署的 Release Host 实测 13/13 通过（O3/O4/O8 的缺陷在 `f5a934d` 修复后复验）；Android 全部入站路径（首条与稳态）已在审计 E.2（`355a32c`）统一接入严格 `parseHostMessage` + 严格分帧，畸形稳态消息终结连接且不重连（7 项专用用例）。
 > - 字节串中的换行仅用于阅读分组；实际传输为连续字节流。
 
 ---
@@ -175,7 +175,7 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 | O10 | 并发认证：连接 A 处于 `Authenticating`（已连接、尚未完成认证）时连接 B 尝试使用同一 Token | 连接 A 保持未完成 `AUTH`；连接 B 连接（或发送相同 Token 的 `AUTH`） | Host 拒绝并发连接 B：`ERROR(AUTH_IN_PROGRESS 0x0004)` 并关闭 B；不计入该 Token 失败次数，不改变 Token 状态，不影响连接 A 继续认证成功；不能通过并发连接获得额外尝试次数。**后续行为：** A 认证成功 → 所有后续连接一律 `ERROR(AUTH_FAILED 0x0002)`（不再 `AUTH_IN_PROGRESS`）；A 5s 超时或认证完成前断开 → 释放认证槽、Token 退回 `Delivered`（计数不重置），后续连接重新竞争（对应 T-05、T-20） |
 | O11 | 认证成功后（`Authenticated`，连接仍存活），另一连接复用同一 Token | 新连接发送同一 Token 的 `AUTH` | 拒绝并关闭：`ERROR(AUTH_FAILED 0x0002)`（已消费 Token 不可复用）；原连接不受影响，Token 仍绑定原连接 |
 
-> O1–O11 已由 M5-007B/C/D 在 Host `AuthGate`、GUI 与 Android AUTH 首发连接层落地并通过自动化测试；`f5a934d` 在 Host `Server.swift` 补齐认证后顺序状态机（已认证未 HELLO 只允许 HELLO/PING；已 HELLO 未 CONFIG 时 RESIZE 改变尺寸重返等待 CONFIG，TOUCH/KEYFRAME_REQUEST 拒绝；收到 CONFIG 后重复 HELLO 拒绝），违规统一回 `ERROR(UNEXPECTED_MESSAGE 0x0012)` 并在错误帧刷出后关闭；2026-12-31 OPD2413 验收轮实测 O1–O11 全部通过（O8 在 3 秒建流窗口内需 PING 保活，测试脚本按真实客户端 1s PING 节奏）。Android 稳态入站严格校验待审计 P2-6。Token 状态与生命周期规则见 `docs/PROTOCOL.md` §5.2、§5.2.1。
+> O1–O11 已由 M5-007B/C/D 在 Host `AuthGate`、GUI 与 Android AUTH 首发连接层落地并通过自动化测试；`f5a934d` 在 Host `Server.swift` 补齐认证后顺序状态机（已认证未 HELLO 只允许 HELLO/PING；已 HELLO 未 CONFIG 时 RESIZE 改变尺寸重返等待 CONFIG，TOUCH/KEYFRAME_REQUEST 拒绝；收到 CONFIG 后重复 HELLO 拒绝），违规统一回 `ERROR(UNEXPECTED_MESSAGE 0x0012)` 并在错误帧刷出后关闭；2026-12-31 OPD2413 验收轮实测 O1–O11 全部通过（O8 在 3 秒建流窗口内需 PING 保活，测试脚本按真实客户端 1s PING 节奏）。Android 全部入站路径自审计 E.2（`355a32c`）起走严格 `parseHostMessage` + 严格分帧，畸形稳态消息终结连接且不重连。Token 状态与生命周期规则见 `docs/PROTOCOL.md` §5.2、§5.2.1。
 
 **组合交错序列说明（对应 T-08，基于 O5 / O6 / O9）：**
 
@@ -204,7 +204,7 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 
 ## 4. 自动化测试落地要求（M5-007 任务）
 
-**自动化基线（Git `420fccd`，2026-12-31 实测）：** Swift `host-mac/Tests/JAndMacProtocolTests/`（103/103，含 E.1 写队列合并/上界/优先级、写超时、TOUCH 代际/bounds 用例，以及 `f5a934d` 新增的 9 项认证后顺序状态机 O3/O4/O8/重复 AUTH 用例与 T-18 RST 回归用例，XCTest，`swift test --package-path host-mac --disable-sandbox`）、`gui-mac/Tests/JAndMacGUITests/`（138/138，含 `420fccd` 新增的 11 项 adb server 轮询重启策略用例，`swift test --package-path gui-mac --disable-sandbox`）；Kotlin `client-android/app/src/test/java/dev/jandmac/`（86/86，含 `RESIZE` 清除 `streamStarted` 直到下一 `CONFIG` 的用例，JUnit4，`:app:testDebugUnitTest`）。覆盖 1.1–1.12、1.2 拒绝、N1–N24、AUTH 固定 Token 双端逐字节一致、ERROR 长度 0/512/513 与非法 UTF-8、头大小端、零载荷、16 MiB 边界与超限、短读/粘包/跨包/EOF、未知类型、尾随字节与全部字段边界；Host `AuthGate`/回环集成与真实子进程 Token 重发、GUI `GuiAuthSession`/状态行、`HostProcess` 管道、Android `SessionTokenFile`/`AndroidAuthState`/`ConnectionAuth` 均有专门测试。**2026-12-31 OPD2413 真机验收：O1–O11/T-16 向量 13/13、T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 光标/触摸/旋转实测通过；T-12/T-23/T-24 的 GUI 交互侧仅由 GUI 单测覆盖，10 分钟长稳与 FPS 实测归 M5-010。**
+**自动化基线（Git `355a32c`，2026-12-31 实测）：** Swift `host-mac/Tests/JAndMacProtocolTests/`（106/106，含 E.1 写队列合并/上界/优先级、写超时、TOUCH 代际/bounds 用例，`f5a934d` 新增的 9 项认证后顺序状态机 O3/O4/O8/重复 AUTH 用例与 T-18 RST 回归用例，以及 E.2 新增的 `CursorAndCoordinateTests` 3 项：`normalizedU16` 向量、`displayPoint` 反归一化、`forceSend` 重发未变指针状态；XCTest，`swift test --package-path host-mac --disable-sandbox`）、`gui-mac/Tests/JAndMacGUITests/`（138/138，含 `420fccd` 新增的 11 项 adb server 轮询重启策略用例，`swift test --package-path gui-mac --disable-sandbox`）；Kotlin `client-android/app/src/test/java/dev/jandmac/`（104/104，含 `RESIZE` 清除 `streamStarted` 直到下一 `CONFIG` 的用例、E.2 新增的 7 项稳态严格校验/畸形拒绝用例、`TouchNormalizationTest` 3 项双端归一化向量、`TouchCoalescingTest` 8 项节流/尾随/drain/reset/指针切换/高频突发用例，JUnit4，`:app:testDebugUnitTest`）。覆盖 1.1–1.12、1.2 拒绝、N1–N24、AUTH 固定 Token 双端逐字节一致、ERROR 长度 0/512/513 与非法 UTF-8、头大小端、零载荷、16 MiB 边界与超限、短读/粘包/跨包/EOF、未知类型、尾随字节与全部字段边界；Host `AuthGate`/回环集成与真实子进程 Token 重发、GUI `GuiAuthSession`/状态行、`HostProcess` 管道、Android `SessionTokenFile`/`AndroidAuthState`/`ConnectionAuth` 均有专门测试。**2026-12-31 OPD2413 真机验收：O1–O11/T-16 向量 13/13、T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、日志零明文 Token、E.1 光标/触摸/旋转实测通过；E.2 探针实测 60/90/120 Hz 虚拟屏/采集/CONFIG/解码、静态光标重发与 PopupWindow dismiss、短滑/长滑终点精度、正常会话严格入站无拒收；T-12/T-23/T-24 的 GUI 交互侧仅由 GUI 单测覆盖，10 分钟长稳与全画幅运动 FPS 实测归 M5-010。**
 
 - 协议编解码函数应可在不启动网络/显示器的情况下进行单元测试（Swift + Kotlin 两端各自实现基于上述向量的编解码/校验测试）。
 - 至少覆盖：每条合法消息 round-trip；N1–N24；O1–O11；第 3 节分帧边界（可用内存管道/ByteArrayInputStream/流式测试）；`Length` 上限边界；错误码/`ERROR` 文本长度上限。

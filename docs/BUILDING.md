@@ -78,7 +78,7 @@ cd client-android && source ../scripts/env.sh && ./gradlew --no-daemon :app:test
 ```
 
 > 本机 SwiftPM manifest 编译需要 `--disable-sandbox`（`sandbox_apply: Operation not permitted`）。JUnit4 仅作为 `testImplementation` 依赖，不进入 APK runtime classpath。
-> 2026-12-31 实测基线（`420fccd`）：Host 103/103、GUI 138/138、Android 86/86，合计 327 用例全通过。
+> 2026-12-31 实测基线（`355a32c`）：Host 106/106、GUI 138/138、Android 104/104，合计 348 用例全通过。
 
 ### Host 构建细节
 
@@ -147,15 +147,15 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 - `HELLO 0x01`（手机 → Mac）：`u16 version, u16 width, u16 height, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities`（v3 精确 11 字节）。
   - `capabilities bit0`：手机支持独立光标覆盖层。
   - **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，**正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺**，不存在未认证降级通道；纯协议层对 `version != 3` 返回 `UNSUPPORTED_VERSION`。不修改 ADR-0001 已 Accepted 的决策正文，不宣称未经测试的兼容性。
-  - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；当前 `Connection.kt` 的稳态入站仍按本地 `Protocol.VERSION=3` 判断布局，是已知待修复缺陷（审计 P2-6）；纯协议层已提供严格 v3 解析函数并在认证前首条 Host 消息接入，稳态路径待接入。
+  - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；V1 仅支持 V3（Android `HELLO.version = 3`，Host 仅 V3），自审计 E.2（`355a32c`）起 Android 全部入站消息（首条与稳态）统一经严格 `parseHostMessage` + `readFrameStrict`，`CONFIG` 按 V3 布局与 Annex B 参数集校验，畸形消息终结连接且不重连。
 - `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`（v1/v2 历史布局仅供对照，**V1 正式产品仅使用 v3**）。
   - `displayWpt/displayHpt` 是虚拟显示器的点尺寸（`CGDisplayBounds`），手机据此把光标按与桌面相同的比例渲染（1:1 视频时箭头 = 28×40 pt × 屏幕像素密度）。
 - `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。最小模型；codec 由当前生效的 `CONFIG` 决定，无通用 ACK；但 Android 解码器 `configure()` 失败必须通过 `ERROR` 反馈 Host（M5-009 待实施）。
 - `CURSOR 0x87`（Mac → 手机，V1 正式基线 `HELLO.version=3` 且客户端 `capabilities bit0` 开启）：`u8 visible, u8 shape, u16 x, u16 y`。坐标按虚拟显示器边界归一化为 `0..65535`；`shape=0` 深色箭头（浅色内容用），`shape=1` 浅色箭头（深色内容用）。
-- **M5-007B/C/D 三端源码已实现（真机全链路验收待 M5-007D）**：
+- **M5-007B/C/D 三端源码已实现（OPD2413 真机验收主体已于 2026-12-31 通过）**：
   - `AUTH 0x06`（手机 → Mac）：每会话随机 32 字节 Token 认证；认证成功前禁止创建/修改虚拟显示器、启动采集/编码或接受输入；5 s 超时；每个 Token 最多 3 次认证尝试，认证失败只关闭当前 TCP 连接、Token 不立即失效，失败次数跨 TCP 连接累计，第 3 次失败立即作废并需 GUI 生成新 Token；认证成功后 Token 立即消费并绑定连接，此后断开/停止/会话结束才立即失效；并发认证以 `AUTH_IN_PROGRESS` 拒绝且不计失败次数；Android 断线或认证失败后等待 GUI 下发并确认取得新 Token 再重连；Token 不写入日志/普通命令行参数/不受限制的环境变量。安全下发与确认流程见 `docs/ARCHITECTURE.md` §6.3、生命周期见 `docs/PROTOCOL.md` §5.2。`adb push` 成功不等于 Android 已取得 Token，需明确的读取/取得确认。
   - `ERROR`（手机 → Mac `0x07` / Mac → 手机 `0x83`）：最小错误反馈，错误码见 `docs/PROTOCOL.md` §5.11；认证/协议/采集/显示器错误路径已实现，解码 configure/运行失败与编码运行时回退反馈待 M5-009，禁止静默黑屏。
-  - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。双端协议层、Host `Server.swift` 连接层与 Android 认证前首条 Host 消息已完成严格校验并通过自动化测试；Android 稳态入站严格解析仍待审计 P2-6。
+  - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。双端协议层、Host `Server.swift` 连接层与 Android 全部入站路径（首条与稳态）已完成严格校验并通过自动化测试（审计 E.2，`355a32c`）；畸形消息终结连接且不重连。
 - `STYLUS` 延后 V2/M7；`QUALITY` 延后 V1.5/M6，V1 不分配其类型值。
 
 ### 5.2 光标为什么不拖影
@@ -165,8 +165,8 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 新链路（v3 基线，或 `HELLO.version >= 2` + 手机能力位）：
 
 1. Host 捕获时 `showsCursor=false`，视频里没有鼠标指针。
-2. `CursorTracker` 在独立 `jandmac.cursor` 队列上用 8 ms 定时器轮询 `CGEvent(source: nil)?.location`，按虚拟屏 bounds 归一化；仅在坐标或可见性变化时通过控制通道发送 `CURSOR`。
-3. 手机 `Connection` 读线程解析 `CURSOR` 后只写一个 `AtomicReference<CursorState>`；UI 线程在下一次 vsync 用最新状态把 `CursorView` 放进一个独立的小子窗口（`PopupWindow`，无触摸、无焦点、允许出屏）并移动到指针位置。
+2. `CursorTracker` 在独立 `jandmac.cursor` 队列上用 8 ms 定时器轮询 `CGEvent(source: nil)?.location`，按虚拟屏 bounds 归一化（四舍五入 `normalizedU16`）；仅在坐标或可见性变化时通过控制通道发送 `CURSOR`；手机发出 `KEYFRAME_REQUEST`（如后台回前台 Surface 重建）时调用 `forceSend()` 清去重并重发当前状态（含静止指针）。
+3. 手机 `Connection` 读线程解析 `CURSOR` 后只写一个 `AtomicReference<CursorState>`；UI 线程在下一次 vsync 用最新状态把 `CursorView` 放进一个独立的小子窗口（`PopupWindow`，无触摸、无焦点、允许出屏）并移动到指针位置；光标不可见或 Surface 销毁时 `PopupWindow.dismiss()`，再次可见时重新 `showAtLocation`。
    - 为什么不直接放在 Activity 窗口里：全屏 `SurfaceView` 会在窗口的透明区域上打孔，而透明区域只在 layout 时重算；叠加 View 始终位于孔内，SurfaceFlinger 会把整个窗口层当作全透明层丢弃，箭头画了也不会被合成（真机 dumpsys 证实 HWC 输出层中没有窗口层）。子窗口拥有独立图层，不受 punch-hole 影响。
 4. 光标路径完全绕开捕获、编码器、视频 socket 队列、解码器与 SurfaceFlinger；视频帧仍可能在网络/解码中延迟，但光标永远是最新的。
 5. `CursorView` 不接收触摸；坐标映射使用实际视频 letterbox 矩形，因此旋转、裁切、宽高比变化时光标仍然对齐。
@@ -263,7 +263,9 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 >
 > **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi。
 >
-> **M5-007D 真机验收记录（2026-12-31，OPD2413 序列号 `585f1ce9`，Android 16 / 2400×3392 / 420 dpi，macOS 26.7.3 Apple M1 Pro）：** 代码基线 `07795e4` + 验收修复 `f5a934d` + GUI 轮询修复 `420fccd`；部署 `/Applications/JAndMac.app` 内 Release Host（`JAndMac Local` 签名）与 Release APK；Host 经 responsibility-disclaim 子进程启动以获得 `JAndMac Host` TCC 归属（`doctor`: Screen Recording OK / Accessibility OK），Android 侧由 `adb reverse tcp:27183` 接入，脚本驱动原始 TCP 客户端与真机。**通过：** T-01 正常认证 + v3 会话（ACK 写回、Token 文件即刻删除、`AUTH_OK`→虚拟屏→`SESSION_ONLINE`、`CONFIG hevc 3392x2400@60`、硬件低延迟解码器正常）；T-06/T-07 重放与超时；T-13（无 Token 不发起连接、未 `DELIVERED` 拒绝认证且无副作用）；T-14/T-21（force-stop 后 2.10s 新 Token 复用同一虚拟屏，10s 宽限到期销毁）；T-15/场景 C（Host SIGKILL 后设备 0 次自动重连、虚拟屏随进程消失、新 Host+新 Token 上线）与 D（SIGINT 退出码 0、虚拟屏移除）；场景 E（错误 Token×3 作废、第 4 次正确 Token 仍拒）；G（30.1s `AUTH_TOKEN_EXPIRED`）；F/T-20/T-24 Android 侧（恰好 3 次连接、2 次 1s 退避、写 `.jandmac-session.retry-exhausted` 仅含 `sessionID`）；O1–O11 与 T-16 向量 13/13（含修复后的 O3/O4/O8 回 `ERROR(UNEXPECTED_MESSAGE 0x0012)` 并关闭、T-18 对端 RST 后 Host 存活并可继续认证）；日志明文 Token 全变体扫描 0 命中；E.1 硬件复核（`cursor msgs/s` 非零、`0 write failures / 0 control drops / 0 frame drops / write backlog 0`、旋转 `RESIZE`×2 + `CONFIG`×3 无断连、竖屏点击中心后指针落于虚拟屏中心 `(-600,848)`）。**首轮发现并在 `f5a934d` 修复的缺陷：** ① T-18 对端 RST 致 Host 被 SIGPIPE 杀死（未检查 `setsockopt` 返回且无进程级忽略）；② O3/O4/O8 认证后缺少消息顺序状态机（现为 `awaitingHello → awaitingConfig → streaming`，并回 `ERROR 0x0012` 后关闭；Android `RESIZE` 后清除 `streamStarted` 并在下一 `CONFIG` 前不发送 `TOUCH`）。**本轮未执行：** T-12（GUI 10s ACK 超时清理）、T-23（GUI `.starting`→`.running` 时机）、T-24 GUI 侧轮询/重发（当前环境无 UI 脚本权限，仅 GUI 单测 138/138 覆盖）；10 分钟以上长稳与 60/90/120 FPS 实测（归 M5-010）。**环境观察（已修复）：** 首轮曾复现空闲 GUI 每 1.5s `adb devices` 轮询在 USB 视频负载下超时并执行 `adb kill-server`，切断外部 `adb reverse` 会话（GUI 自身会话期间不重启）。后续在 GUI 轮询修复中处理：后台轮询不再重启 adb server，显式“重新检查”仅在确认无活动会话/隧道时重启（见 §6 设备检测）；修复后真机 3×35 s 空闲 GUI + 外部会话复测无断连、adb server PID 不变（`420fccd`，11 项 GUI 单测覆盖该策略）。真机全链路发布验收仍待 M5-010 汇总。
+> **M5-007D 真机验收记录（2026-12-31，OPD2413 序列号 `585f1ce9`，Android 16 / 2400×3392 / 420 dpi，macOS 26.7.3 Apple M1 Pro）：** 代码基线 `07795e4` + 验收修复 `f5a934d` + GUI 轮询修复 `420fccd`；部署 `/Applications/JAndMac.app` 内 Release Host（`JAndMac Local` 签名）与 Release APK；Host 经 responsibility-disclaim 子进程启动以获得 `JAndMac Host` TCC 归属（`doctor`: Screen Recording OK / Accessibility OK），Android 侧由 `adb reverse tcp:27183` 接入，脚本驱动原始 TCP 客户端与真机。**通过：** T-01 正常认证 + v3 会话（ACK 写回、Token 文件即刻删除、`AUTH_OK`→虚拟屏→`SESSION_ONLINE`、`CONFIG hevc 3392x2400@60`、硬件低延迟解码器正常）；T-06/T-07 重放与超时；T-13（无 Token 不发起连接、未 `DELIVERED` 拒绝认证且无副作用）；T-14/T-21（force-stop 后 2.10s 新 Token 复用同一虚拟屏，10s 宽限到期销毁）；T-15/场景 C（Host SIGKILL 后设备 0 次自动重连、虚拟屏随进程消失、新 Host+新 Token 上线）与 D（SIGINT 退出码 0、虚拟屏移除）；场景 E（错误 Token×3 作废、第 4 次正确 Token 仍拒）；G（30.1s `AUTH_TOKEN_EXPIRED`）；F/T-20/T-24 Android 侧（恰好 3 次连接、2 次 1s 退避、写 `.jandmac-session.retry-exhausted` 仅含 `sessionID`）；O1–O11 与 T-16 向量 13/13（含修复后的 O3/O4/O8 回 `ERROR(UNEXPECTED_MESSAGE 0x0012)` 并关闭、T-18 对端 RST 后 Host 存活并可继续认证）；日志明文 Token 全变体扫描 0 命中；E.1 硬件复核（`cursor msgs/s` 非零、`0 write failures / 0 control drops / 0 frame drops / write backlog 0`、旋转 `RESIZE`×2 + `CONFIG`×3 无断连、竖屏点击中心后指针落于虚拟屏中心 `(-600,848)`）。**首轮发现并在 `f5a934d` 修复的缺陷：** ① T-18 对端 RST 致 Host 被 SIGPIPE 杀死（未检查 `setsockopt` 返回且无进程级忽略）；② O3/O4/O8 认证后缺少消息顺序状态机（现为 `awaitingHello → awaitingConfig → streaming`，并回 `ERROR 0x0012` 后关闭；Android `RESIZE` 后清除 `streamStarted` 并在下一 `CONFIG` 前不发送 `TOUCH`）。**本轮未执行：** T-12（GUI 10s ACK 超时清理）、T-23（GUI `.starting`→`.running` 时机）、T-24 GUI 侧轮询/重发（当前环境无 UI 脚本权限，仅 GUI 单测 138/138 覆盖）；10 分钟以上长稳与全画幅运动 60/90/120 FPS 吞吐实测（归 M5-010；E.2 已测刷新率链路，见下段）。**环境观察（已修复）：** 首轮曾复现空闲 GUI 每 1.5s `adb devices` 轮询在 USB 视频负载下超时并执行 `adb kill-server`，切断外部 `adb reverse` 会话（GUI 自身会话期间不重启）。后续在 GUI 轮询修复中处理：后台轮询不再重启 adb server，显式“重新检查”仅在确认无活动会话/隧道时重启（见 §6 设备检测）；修复后真机 3×35 s 空闲 GUI + 外部会话复测无断连、adb server PID 不变（`420fccd`，11 项 GUI 单测覆盖该策略）。真机全链路发布验收仍待 M5-010 汇总。
+
+> **审计 E.2 真机验证记录（2026-12-31 续，OPD2413，代码基线 `355a32c`，Release Host + Release APK 已重签部署）：** **P2-1 刷新率**：独立探针 `jandmac display --fps 60/90/120` 注册虚拟屏 60/90/120 Hz；真实会话在 60/90/120 三档下分别观察到 `mode requested ... @ N Hz` → `set-mode ... refresh N Hz applied` → `dispmode refresh=60/90/120` → `capture started ... @ N fps` → `CONFIG ... @ N fps` → Android `decoder ... @Nfps`；90/120 实测需预交付 Token 以接受首连（见下观察项）。**P1-5/P3-2**：光标可见时窗口列表有 `PopupWindow`；`KEYCODE_HOME` 后 `PopupWindow` 消失（dismiss 生效）；回前台后 Host 记录 `keyframe requested by phone`，`PopupWindow` 重新出现、解码器重建正常。**P2-3**：会话稳定后点击落点 `(-508.99, 419.99)` 对期望 `(-509, 420)`，20/30/50/120/400 ms 滑动终点 7/7 精确到位（误差 ≤0.02 pt），全程 `0 write failures / 0 control drops / 0 frame drops / write backlog 0`，无断连/崩溃。**P2-6/P3-3**：正常会话全程严格 `parseHostMessage` 无拒收；单测覆盖稳态畸形 CURSOR/FRAME/CONFIG/PONG/未知类型拒绝与双端归一化向量。**未提高自动码率**（未做全画幅运动吞吐测量，保留现有 `autoBitrateMbps` 公式与上限）。**观察项（既有行为，未在 E.2 修改）：** ① Android `HELLO.maxFps` 取瞬时 `display.refreshRate`（启动动画 120、空闲约 1 s 后 60），常规 GUI 流程重连时通常协商为 60，若要让 90/120 默认生效需另行评估上报策略；② 会话建立早期既有 1.5 s 布局变化静音窗口可能恰好覆盖首个手势（E.1 P1-1 机制），建议后续评估。测试设置已还原、无残留 Host 进程/虚拟屏、远端 Token 已清理。
 
 1. **设备连接**：`adb devices` 显示 `device`；GUI 左侧出现机型、Android 版本、分辨率与 DPI。
 2. **首次授权**：点“请求权限”，确认系统设置中 `JAndMac Host` 同时拥有屏幕录制与辅助功能；必要时重开 GUI/重新开始投屏。

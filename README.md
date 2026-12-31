@@ -120,10 +120,10 @@ source scripts/env.sh                 # 补齐 JAVA_HOME / ANDROID_HOME / PATH
 | 方向 | 类型 | 载荷 | 说明 |
 | --- | --- | --- | --- |
 | 手机 → Mac | `HELLO 0x01` | `u16 version=3, u16 w, u16 h, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities` | `capabilities bit0 = cursor overlay`；v3 载荷固定 11 字节；V1 正式基线仅 v3（M5-007B-02 Q1 决策正式取消旧 v1/v2 兼容承诺） |
-| 手机 → Mac | `AUTH 0x06` | `u8 method=1, u16 tokenLength=32, token[32]` | **源码已实现（M5-007B/C/D，真机全链路验收待 M5-007D）**；每会话随机 Token 认证，认证成功前无任何显示/采集/输入副作用 |
-| 手机 → Mac | `RESIZE 0x02`、`TOUCH 0x03`、`KEYFRAME_REQUEST 0x04`、`PING 0x05` | 见 `docs/PROTOCOL.md` | 已实现；Host 连接层与双端协议层已接入 v3 严格校验，Android 稳态入站严格校验仍待审计 P2-6 |
+| 手机 → Mac | `AUTH 0x06` | `u8 method=1, u16 tokenLength=32, token[32]` | **源码已实现（M5-007B/C/D，OPD2413 真机验收主体已于 2026-12-31 通过）**；每会话随机 Token 认证，认证成功前无任何显示/采集/输入副作用 |
+| 手机 → Mac | `RESIZE 0x02`、`TOUCH 0x03`、`KEYFRAME_REQUEST 0x04`、`PING 0x05` | 见 `docs/PROTOCOL.md` | 已实现；Host 连接层与双端协议层已接入 v3 严格校验，Android 全部入站消息（首条与稳态）自审计 E.2 经严格 `parseHostMessage` + 严格分帧 |
 | 手机 → Mac | `ERROR 0x07` | `u16 code, u16 messageLength, UTF-8 message` | **源码已实现（编解码与认证/协议错误路径；解码失败反馈待 M5-009）** |
-| Mac → 手机 | `CONFIG 0x81` | `u8 codec, u16 w, u16 h, u8 fps, u16 displayWpt, u16 displayHpt, Annex-B 参数集` | v3 布局（V1 正式基线）；pt 尺寸用于手机端光标按桌面比例渲染；Android 须按协商布局解析 CONFIG（稳态协商解析仍待 P2-6），不承诺兼容旧 Host |
+| Mac → 手机 | `CONFIG 0x81` | `u8 codec, u16 w, u16 h, u8 fps, u16 displayWpt, u16 displayHpt, Annex-B 参数集` | v3 布局（V1 正式基线）；pt 尺寸用于手机端光标按桌面比例渲染；Android `HELLO.version=3`、Host 仅 V3，CONFIG 经严格 `parseHostMessage` 按 V3 布局校验，不承诺兼容旧 Host |
 | Mac → 手机 | `FRAME 0x82` | `u8 key, u64 ptsMicros, Annex-B access unit` | 最小模型；codec 由当前 CONFIG 决定，无逐帧 codec/sequence |
 | Mac → 手机 | `PONG 0x85`、`BYE 0x86`、`CURSOR 0x87` | 见 `docs/PROTOCOL.md` | `CURSOR` 为 x/y 视频矩形内 0..65535 归一化坐标；shape 0 = 深色箭头，1 = 浅色箭头 |
 | Mac → 手机 | `ERROR 0x83` | `u16 code, u16 messageLength, UTF-8 message` | **源码已实现（认证/协议/采集/显示器错误反馈）** |
@@ -145,8 +145,8 @@ V1 正式基线为 v3 且 `capabilities & 1 != 0`，Host 关闭视频光标并�
 **尚未验证 / 待重测：**
 
 - 鼠标拖影的长时间人工观察、旋转/折叠等 RESIZE 场景、扩展 / 镜像切换与多显示器重排。
-- 已实现并在 OPD2413 完成真机验收主体（M5-007D，2026-12-31，基线 `420fccd`）：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量、认证后消息顺序状态机、审计 E.1 有界合并写队列 / 写超时 / TOUCH-RESIZE 代际与统一 bounds（自动化基线：Host 103/103、GUI 138/138、Android 86/86，合计 327 用例）。实测通过：T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、场景 C/D/E/F(Android 侧)/G、O1–O11/T-16 向量 13/13、日志无明文 Token 扫描、E.1 光标/触摸/旋转与写队列指标（0 写失败/丢弃/积压）。首轮发现的 T-18 对端 RST 致 Host SIGPIPE 崩溃与 O3/O4/O8 顺序校验缺口已在 `f5a934d` 修复并复验；首轮观察到的空闲 GUI 轮询误杀 adb server 问题已在 `420fccd` 修复（后台轮询绝不重启共享 adb server，显式刷新仅在确认无活动 Host/隧道时重启）并真机复测。仍余：T-12/T-23/T-24 的 GUI 交互侧（仅 GUI 单测覆盖）与 10 分钟长稳 / 60·90·120 FPS 实测（M5-010）。
-- 待实施 V1 项：HEVC→H.264 创建/运行时回退与 Android 解码失败反馈（M5-009）、会话状态机/异常恢复与 Android 最小状态 UI（M5-008）、审计 P1-5 Surface 重建光标、P2-1 虚拟屏刷新率 60Hz 硬编码、P2-6 Android 稳态严格校验。详见 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` 与 `DEVELOPMENT_PLAN.md` M5-007D～M5-010。
+- 已实现并在 OPD2413 完成真机验收主体（M5-007D，2026-12-31，基线 `355a32c`）：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量、认证后消息顺序状态机、审计 E.1 有界合并写队列 / 写超时 / TOUCH-RESIZE 代际与统一 bounds、审计 E.2 的光标 `forceSend()`/PopupWindow `dismiss()`、虚拟屏刷新率跟随协商 fps、Android 全量入站严格解析、双端坐标归一化统一与触控 MOVE 合并/尾随补发（自动化基线：Host 106/106、GUI 138/138、Android 104/104，合计 348 用例）。实测通过：T-01/T-06/T-13–T-15/T-18/T-21/T-24 Android 侧、场景 C/D/E/F(Android 侧)/G、O1–O11/T-16 向量 13/13、日志无明文 Token 扫描、E.1 光标/触摸/旋转与写队列指标（0 写失败/丢弃/积压），以及 E.2 探针：60/90/120 Hz 会话刷新全链路、静态光标重发 + HOME 后 PopupWindow dismiss、短滑/长滑终点 7/7 精确到位、正常会话严格入站无拒收。首轮发现的 T-18 对端 RST 致 Host SIGPIPE 崩溃与 O3/O4/O8 顺序校验缺口已在 `f5a934d` 修复并复验；首轮观察到的空闲 GUI 轮询误杀 adb server 问题已在 `420fccd` 修复（后台轮询绝不重启共享 adb server，显式刷新仅在确认无活动 Host/隧道时重启）并真机复测。自动码率未提高（未做全画幅运动吞吐测量）。仍余：T-12/T-23/T-24 的 GUI 交互侧（仅 GUI 单测覆盖）、E.2 观察项（Android `HELLO.maxFps` 取瞬时刷新率导致高刷常协商为 60；既有 1.5 s 静音窗口可能吞掉会话首个手势）、审计 P2-2/P2-4/P2-5 扩展评估与 10 分钟长稳 / 全画幅运动 60·90·120 FPS 实测（M5-010）。
+- 待实施 V1 项：HEVC→H.264 创建/运行时回退与 Android 解码失败反馈（M5-009）、会话状态机/异常恢复与 Android 最小状态 UI（M5-008）；审计剩余 P2-2/P2-4/P2-5 为需要协议/行为决策的扩展项。详见 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` 与 `DEVELOPMENT_PLAN.md` M5-007D～M5-010。
 - 按 `docs/BUILDING.md` 中的真机验证清单与 V1 平台基线继续确认。
 
 其他限制：
