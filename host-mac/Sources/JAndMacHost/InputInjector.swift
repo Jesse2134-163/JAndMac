@@ -19,7 +19,8 @@ final class InputInjector {
     private var clickCount = 1
     private var lastCount = 1 // the phone sends the fingers' midpoint, which jumps when a finger lands/lifts
     private var scrollRemainder = (x: 0.0, y: 0.0) // keeps sub-pixel finger movement
-    /// Latest static mute generation whose gesture cleanup has run on `queue`.
+    /// Latest static mute generation whose gesture cleanup fully released all held buttons on `queue`.
+    /// A generation with a failed MouseUp stays unmarked so a later TOUCH retries cleanup.
     private var cleanedMuteGeneration: UInt64 = 0
     private let longPressDelayMs: Int
     private let postEvent: (CGEventType, CGPoint, CGMouseButton, Int) -> Bool
@@ -110,8 +111,12 @@ final class InputInjector {
             guard mute.generation == enqueuedGeneration, !mute.muted else { return }
             // Terminate any gesture from the previous generation at the mute boundary on this
             // queue, even if the layout callback's `cancelAll()` has not reached it yet.
+            // A generation stays unmarked while a MouseUp fails, so the next TOUCH retries it.
             if cleanedMuteGeneration != mute.generation {
                 cancelAllOnQueue(muteGeneration: mute.generation)
+                // Cleanup reset the gesture state; if a button is still held, its MouseUp failed.
+                // Reject this TOUCH instead of starting a new gesture on top of a held button.
+                guard pressedButtons.isEmpty else { return }
             }
 #if DEBUG
             Self.onQueueBeforeProcessForTest?()
@@ -161,8 +166,9 @@ final class InputInjector {
         lastTapPoint = .zero
         clickCount = 1
         scrollRemainder = (0, 0)
-        // Only mark this generation cleaned after the cleanup body has actually run.
-        cleanedMuteGeneration = generation
+        // Only mark this generation cleaned once every held button was actually released,
+        // so a failed MouseUp keeps the generation retryable by the next TOUCH or cancelAll().
+        if pressedButtons.isEmpty { cleanedMuteGeneration = generation }
     }
 
 #if DEBUG
@@ -179,6 +185,7 @@ final class InputInjector {
         let lastTapPoint: CGPoint
         let clickCount: Int
         let scrollRemainder: (x: Double, y: Double)
+        let cleanedMuteGeneration: UInt64
     }
 
     /// Read-only observer used by unit tests (no side effects).
@@ -186,7 +193,7 @@ final class InputInjector {
         queue.sync {
             Snapshot(state: state, pressedButtons: pressedButtons, longPressToken: longPressToken,
                      lastTapTime: lastTapTime, lastTapPoint: lastTapPoint, clickCount: clickCount,
-                     scrollRemainder: scrollRemainder)
+                     scrollRemainder: scrollRemainder, cleanedMuteGeneration: cleanedMuteGeneration)
         }
     }
 

@@ -33,16 +33,17 @@ final class InputInjectorCancelAllTests: XCTestCase {
         var lines: [String] { lock.lock(); defer { lock.unlock() }; return storage }
     }
 
-    /// Deterministic failure gate: the first left MouseUp fails, later events succeed.
+    /// Deterministic failure gate: the first `failCount` left MouseUps fail, later events succeed.
     private final class UpFailureGate {
         private let lock = NSLock()
-        private var failNextLeftUp = true
+        private var remainingFailures: Int
         private var downs = 0
+        init(failCount: Int = 1) { remainingFailures = failCount }
         func shouldFail(_ type: CGEventType) -> Bool {
             lock.lock(); defer { lock.unlock() }
             if type == .leftMouseDown { downs += 1 }
-            if type == .leftMouseUp && failNextLeftUp {
-                failNextLeftUp = false
+            if type == .leftMouseUp && remainingFailures > 0 {
+                remainingFailures -= 1
                 return true
             }
             return false
@@ -438,6 +439,94 @@ final class InputInjectorCancelAllTests: XCTestCase {
         XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
         XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
         XCTAssertEqual(gate.downCount, 1)
+    }
+
+    /// A failed MouseUp during a layout mute must leave the generation unmarked so that a new
+    /// TOUCH after the mute retries cleanup first and only then begins its gesture.
+    func testLayoutMuteMouseUpFailureRetriesCleanupBeforeNewDown() {
+        let sink = Sink()
+        let gate = UpFailureGate()
+        let inj = InputInjector(longPressDelayMs: longPressDelayMs, isTrusted: { true }) { type, p, button, clicks in
+            guard !gate.shouldFail(type) else { return false }
+            return sink.record(type, p, button, clicks)
+        }!
+        startDrag(inj) // 1. MouseDown succeeded; state == .dragging, pressedButtons == [.left]
+        XCTAssertEqual(gate.downCount, 1)
+        let genBefore = InputInjector.muteGenerationForTest()
+        sink.clear()
+
+        // 2-3. Layout mute starts and cleanup's first MouseUp injection fails.
+        InputInjector.muteAfterLayoutChange()
+        let mutedGeneration = InputInjector.muteGenerationForTest()
+        XCTAssertEqual(mutedGeneration, genBefore + 1)
+        inj.cancelAll()
+
+        let failed = inj.testSnapshot
+        XCTAssertEqual(failed.state, .idle)
+        XCTAssertEqual(failed.pressedButtons, [.left]) // 4. held button retained
+        XCTAssertNotEqual(failed.cleanedMuteGeneration, mutedGeneration) // 5. not marked cleaned
+        XCTAssertTrue(sink.events.isEmpty)
+
+        // 6. Simulate the 1500ms mute expiring without changing the generation.
+        InputInjector.clearMuteForTest()
+
+        // 7-9. New DOWN retries cleanup (2nd MouseUp succeeds) before `process` runs.
+        send(inj, 0, p0)
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp, .mouseMoved])
+        XCTAssertEqual(sink.events.first?.button, .left)
+        XCTAssertEqual(inj.testSnapshot.cleanedMuteGeneration, mutedGeneration)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+        XCTAssertEqual(inj.testSnapshot.state, .pending)
+        XCTAssertEqual(gate.downCount, 1) // no duplicate MouseDown during retry
+
+        // 10. Complete the new gesture: a single clean tap, no mixed state with the old drag.
+        sink.clear()
+        send(inj, 2, p0)
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseDown, .leftMouseUp])
+        XCTAssertEqual(sink.events.first?.clicks, 1)
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+        XCTAssertEqual(gate.downCount, 2) // only the new tap's MouseDown
+    }
+
+    /// If the cleanup retry also fails, the new TOUCH must be rejected rather than running
+    /// `process` on top of a still-held button; a later successful `cancelAll()` unblocks it.
+    func testLayoutMuteMouseUpRetryFailureBlocksProcessUntilLaterCancelAll() {
+        let sink = Sink()
+        let gate = UpFailureGate(failCount: 2)
+        let inj = InputInjector(longPressDelayMs: longPressDelayMs, isTrusted: { true }) { type, p, button, clicks in
+            guard !gate.shouldFail(type) else { return false }
+            return sink.record(type, p, button, clicks)
+        }!
+        startDrag(inj)
+        sink.clear()
+
+        InputInjector.muteAfterLayoutChange()
+        let mutedGeneration = InputInjector.muteGenerationForTest()
+        inj.cancelAll() // first MouseUp fails
+        XCTAssertEqual(inj.testSnapshot.pressedButtons, [.left])
+        XCTAssertNotEqual(inj.testSnapshot.cleanedMuteGeneration, mutedGeneration)
+
+        InputInjector.clearMuteForTest()
+        send(inj, 0, p0) // triggers the retry (2nd MouseUp fails) -> process must be rejected
+        XCTAssertTrue(sink.events.isEmpty)
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertEqual(inj.testSnapshot.pressedButtons, [.left])
+        XCTAssertNotEqual(inj.testSnapshot.cleanedMuteGeneration, mutedGeneration)
+        XCTAssertEqual(gate.downCount, 1)
+
+        inj.cancelAll() // 3rd MouseUp succeeds and marks the generation cleaned
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+        XCTAssertEqual(inj.testSnapshot.cleanedMuteGeneration, mutedGeneration)
+        sink.clear()
+
+        send(inj, 0, p0)
+        XCTAssertEqual(sink.events.map(\.type), [.mouseMoved])
+        XCTAssertEqual(inj.testSnapshot.state, .pending)
+        send(inj, 2, p0)
+        XCTAssertEqual(sink.events.dropFirst().map(\.type), [.leftMouseDown, .leftMouseUp])
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
     }
 
     // MARK: - P1-1: mute / TOUCH linearization race
