@@ -33,6 +33,23 @@ final class InputInjectorCancelAllTests: XCTestCase {
         var lines: [String] { lock.lock(); defer { lock.unlock() }; return storage }
     }
 
+    /// Deterministic failure gate: the first left MouseUp fails, later events succeed.
+    private final class UpFailureGate {
+        private let lock = NSLock()
+        private var failNextLeftUp = true
+        private var downs = 0
+        func shouldFail(_ type: CGEventType) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if type == .leftMouseDown { downs += 1 }
+            if type == .leftMouseUp && failNextLeftUp {
+                failNextLeftUp = false
+                return true
+            }
+            return false
+        }
+        var downCount: Int { lock.lock(); defer { lock.unlock() }; return downs }
+    }
+
     private let p0 = CGPoint(x: 100, y: 100)
     private let p1 = CGPoint(x: 160, y: 100) // > Config.tapSlopPoints from p0
     private let longPressDelayMs = 80
@@ -150,6 +167,41 @@ final class InputInjectorCancelAllTests: XCTestCase {
         XCTAssertEqual(sink.count(.leftMouseUp), 1)
         XCTAssertEqual(inj.testSnapshot.state, .idle)
         XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+    }
+
+    func testCancelAllRetriesMouseUpAfterPostFailure() {
+        let sink = Sink()
+        let gate = UpFailureGate()
+        let inj = InputInjector(longPressDelayMs: longPressDelayMs, isTrusted: { true }) { type, p, button, clicks in
+            guard !gate.shouldFail(type) else { return false }
+            return sink.record(type, p, button, clicks)
+        }!
+        startDrag(inj)
+        XCTAssertEqual(gate.downCount, 1)
+        sink.clear()
+
+        // First cleanup: MouseDown succeeded, MouseUp failed -> state is reset but left stays held.
+        inj.cancelAll()
+        let first = inj.testSnapshot
+        XCTAssertEqual(first.state, .idle)
+        XCTAssertEqual(first.pressedButtons, [.left])
+        XCTAssertEqual(first.lastTapTime, DispatchTime(uptimeNanoseconds: 0))
+        XCTAssertEqual(first.lastTapPoint, .zero)
+        XCTAssertEqual(first.clickCount, 1)
+        XCTAssertEqual(first.scrollRemainder.x, 0.0)
+        XCTAssertEqual(first.scrollRemainder.y, 0.0)
+        XCTAssertTrue(sink.events.isEmpty)
+
+        // Second cleanup: MouseUp succeeds and the button is removed by `post`.
+        inj.cancelAll()
+        XCTAssertEqual(inj.testSnapshot.state, .idle)
+        XCTAssertTrue(inj.testSnapshot.pressedButtons.isEmpty)
+        XCTAssertEqual(sink.events.map(\.type), [.leftMouseUp])
+        XCTAssertEqual(gate.downCount, 1) // no duplicate MouseDown
+        XCTAssertEqual(sink.count(.leftMouseDown), 0)
+        XCTAssertEqual(sink.count(.rightMouseDown), 0)
+        XCTAssertEqual(sink.count(.rightMouseUp), 0)
+        XCTAssertEqual(sink.count(.otherMouseUp), 0)
     }
 
     func testOldLongPressCallbackAfterCancelAllDoesNotFireRightClick() {

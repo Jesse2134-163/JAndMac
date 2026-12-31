@@ -111,7 +111,8 @@ final class InputInjector {
             }
             post(up, point, button: button)
         }
-        pressedButtons.removeAll()
+        // `post` removes each button only when its MouseUp was successfully posted, so a
+        // failed release stays recorded for a later `cancelAll()` retry.
         state = .idle
         downPoint = .zero
         lastPoint = .zero
