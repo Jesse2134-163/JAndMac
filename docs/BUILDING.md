@@ -64,20 +64,21 @@ cd ..
 make -C gui-mac
 ```
 
-### 协议单元测试与 Host AuthGate / GUI 交付测试（M5-007B-02 起）
+### 协议单元测试与三端 AUTH 自动化测试（Git `f77cced`）
 
 ```bash
-# Swift XCTest（纯协议层 + AuthGate 单元/回环集成测试，无需真实显示器）
+# Swift XCTest（协议层 + AuthGate 单元/回环集成 + 真实子进程 Token 重发测试，无需真实显示器）
 swift test --package-path host-mac --disable-sandbox
 
-# GUI XCTest（GuiAuthSession 状态机/状态行解析 + HostProcess stdin/stdout/stderr 管道测试）
+# GUI XCTest（GuiAuthSession 状态机/状态行解析 + HostProcess 管道 + 真实 Host 集成测试）
 swift test --package-path gui-mac --disable-sandbox
 
-# Android JUnit4 本地 JVM 测试（不连接真实设备）
+# Android JUnit4 本地 JVM 测试（SessionTokenFile / AndroidAuthState / ConnectionAuth 等）
 cd client-android && source ../scripts/env.sh && ./gradlew --no-daemon :app:testDebugUnitTest
 ```
 
 > 本机 SwiftPM manifest 编译需要 `--disable-sandbox`（`sandbox_apply: Operation not permitted`）。JUnit4 仅作为 `testImplementation` 依赖，不进入 APK runtime classpath。
+> 2026-12-31 实测基线：Host 89/89、GUI 127/127、Android 85/85，合计 301 用例全通过。
 
 ### Host 构建细节
 
@@ -146,15 +147,15 @@ make -C host-mac && make -C gui-mac && ./scripts/build-all.sh
 - `HELLO 0x01`（手机 → Mac）：`u16 version, u16 width, u16 height, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities`（v3 精确 11 字节）。
   - `capabilities bit0`：手机支持独立光标覆盖层。
   - **Q1 正式决策（M5-007B-02）：** V1 正式产品仅承诺 Host v3 ↔ Android v3，**正式取消对旧 Android v1/v2 客户端的 best-effort 兼容承诺**，不存在未认证降级通道；纯协议层对 `version != 3` 返回 `UNSUPPORTED_VERSION`。不修改 ADR-0001 已 Accepted 的决策正文，不宣称未经测试的兼容性。
-  - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；当前 `Connection.kt`（截至 `4a9732a`）仅按本地 `Protocol.VERSION=3` 判断布局，是已知待修复缺陷（计划 M5-007B 后续子阶段）；纯协议层已提供严格 v3 解析函数（M5-007B-02），但连接层尚未接入。
-- `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`；v2 无两个 pt 字段；v1 无 fps 字节。**V1 正式产品仅使用 v3 布局**，旧布局不再承诺支持。
+  - **不承诺 Android v3 兼容历史旧 Host**。Android v3 必须根据实际协商结果或明确布局标识解析 `CONFIG`；当前 `Connection.kt` 的稳态入站仍按本地 `Protocol.VERSION=3` 判断布局，是已知待修复缺陷（审计 P2-6）；纯协议层已提供严格 v3 解析函数并在认证前首条 Host 消息接入，稳态路径待接入。
+- `CONFIG 0x81`（Mac → 手机）：v3 为 `u8 codec, u16 width, u16 height, u8 fps, u16 displayWpt, u16 displayHpt, parameterSets...`（v1/v2 历史布局仅供对照，**V1 正式产品仅使用 v3**）。
   - `displayWpt/displayHpt` 是虚拟显示器的点尺寸（`CGDisplayBounds`），手机据此把光标按与桌面相同的比例渲染（1:1 视频时箭头 = 28×40 pt × 屏幕像素密度）。
-- `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。最小模型；codec 由当前生效的 `CONFIG` 决定，无通用 ACK；但 Android 解码器 `configure()` 失败必须通过 `ERROR` 反馈 Host（V1 目标）。
-- `CURSOR 0x87`（Mac → 手机，仅 `HELLO.version >= 2` 且客户端 `capabilities bit0` 开启）：`u8 visible, u8 shape, u16 x, u16 y`。坐标按虚拟显示器边界归一化为 `0..65535`；`shape=0` 深色箭头（浅色内容用），`shape=1` 浅色箭头（深色内容用）。
-- **M5-007B-02 纯协议层已实现（连接层尚未启用，计划 M5-007 后续子阶段）**：
+- `FRAME 0x82`（Mac → 手机）：`u8 keyframe, u64 ptsMicros, annexB access unit bytes...`。最小模型；codec 由当前生效的 `CONFIG` 决定，无通用 ACK；但 Android 解码器 `configure()` 失败必须通过 `ERROR` 反馈 Host（M5-009 待实施）。
+- `CURSOR 0x87`（Mac → 手机，V1 正式基线 `HELLO.version=3` 且客户端 `capabilities bit0` 开启）：`u8 visible, u8 shape, u16 x, u16 y`。坐标按虚拟显示器边界归一化为 `0..65535`；`shape=0` 深色箭头（浅色内容用），`shape=1` 浅色箭头（深色内容用）。
+- **M5-007B/C/D 三端源码已实现（真机全链路验收待 M5-007D）**：
   - `AUTH 0x06`（手机 → Mac）：每会话随机 32 字节 Token 认证；认证成功前禁止创建/修改虚拟显示器、启动采集/编码或接受输入；5 s 超时；每个 Token 最多 3 次认证尝试，认证失败只关闭当前 TCP 连接、Token 不立即失效，失败次数跨 TCP 连接累计，第 3 次失败立即作废并需 GUI 生成新 Token；认证成功后 Token 立即消费并绑定连接，此后断开/停止/会话结束才立即失效；并发认证以 `AUTH_IN_PROGRESS` 拒绝且不计失败次数；Android 断线或认证失败后等待 GUI 下发并确认取得新 Token 再重连；Token 不写入日志/普通命令行参数/不受限制的环境变量。安全下发与确认流程见 `docs/ARCHITECTURE.md` §6.3、生命周期见 `docs/PROTOCOL.md` §5.2。`adb push` 成功不等于 Android 已取得 Token，需明确的读取/取得确认。
-  - `ERROR`（手机 → Mac `0x07` / Mac → 手机 `0x83`）：最小错误反馈，错误码见 `docs/PROTOCOL.md` §5.11；解码 configure/运行失败、编码/采集/显示器失败等必须反馈，禁止静默黑屏。
-  - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。纯协议层已完成编解码/长度/范围/尾随字节/分帧校验与自动化测试；连接层 `Server.swift` / `Connection.kt` 仍仅有 16 MiB 与少量最小长度检查，消息顺序/状态矩阵待后续子阶段。
+  - `ERROR`（手机 → Mac `0x07` / Mac → 手机 `0x83`）：最小错误反馈，错误码见 `docs/PROTOCOL.md` §5.11；认证/协议/采集/显示器错误路径已实现，解码 configure/运行失败与编码运行时回退反馈待 M5-009，禁止静默黑屏。
+  - 严格校验：长度、类型、字段范围、尾随字节、消息顺序/状态矩阵（`docs/PROTOCOL.md` §7）。双端协议层、Host `Server.swift` 连接层与 Android 认证前首条 Host 消息已完成严格校验并通过自动化测试；Android 稳态入站严格解析仍待审计 P2-6。
 - `STYLUS` 延后 V2/M7；`QUALITY` 延后 V1.5/M6，V1 不分配其类型值。
 
 ### 5.2 光标为什么不拖影
@@ -260,7 +261,7 @@ open JAndMac.app/Contents/Resources/host/JAndMacHost.app --args request-permissi
 
 > **历史记录（2026-12-29，OPPO OPD2413，Android 15，3392×2400）：** 已完成核心验证——光标子窗口在两个预设位置像素级对齐并可见、触摸经 `PopupWindow` 正常穿透注入（`input tap` 后 Mac 指针落在注入点）、虚拟屏一次性创建（不再有 set-mode 循环）、停止/退出清理干净。拖影的长时间人工观察、旋转/折叠等场景仍建议按清单复核。该记录的设备为 OPPO / Android 15；与下面当前探测设备（OnePlus / Android 16）不是同一环境，不能混为同一个验证结论。
 >
-> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。另：截至 `4a9732a`，**M5-007B-02 纯协议层已完成**（AUTH/ERROR 编解码、v3 严格校验、分帧与双端自动化测试，见 §2“协议单元测试”），但 `Server.swift` / `Session.swift` / `Connection.kt` 尚未接入 AUTH 状态机，AUTH 尚未启用；连接层 AUTH/严格校验、解码失败反馈、H.264 运行时回退、状态 UI 仍待后续任务实现，真机验证前需先完成对应任务。
+> **当前设备探测记录（2026-12-30，M0-001 差距报告）：** OnePlus OPD2413，Android 16（API 36），2400×3392，420 dpi；尚未据此重新完成完整投屏/交互验收。截至 `f77cced`，**M5-007B/C/D 三端 AUTH 源码与自动化测试已完成**（Host 89/89、GUI 127/127、Android 85/85，见 §2），OPD2413 真机仅记录 `push → 删除 Token → ACK → 清理` 单项验证；重连场景 A–H、解码失败反馈、H.264 运行时回退、Android 状态 UI 与 60/90/120 FPS 实测仍待后续任务完成，真机全链路验收前不得宣称 V1 认证已通过平台验收。
 
 1. **设备连接**：`adb devices` 显示 `device`；GUI 左侧出现机型、Android 版本、分辨率与 DPI。
 2. **首次授权**：点“请求权限”，确认系统设置中 `JAndMac Host` 同时拥有屏幕录制与辅助功能；必要时重开 GUI/重新开始投屏。

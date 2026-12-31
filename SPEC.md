@@ -595,7 +595,7 @@ Android decoder `configure()` failure must be reported to the Host via `ERROR` (
 
 ## 7.5 Session Lifecycle
 
-V1 target sequence (current `35ae202` lacks steps 2 and 6; they are V1 requirements in M5-007):
+V1 target sequence (steps 2 and 6 are implemented in the `f77cced` M5-007 source baseline; full physical-device end-to-end acceptance remains pending under M5-007D / M5-010):
 
 1. GUI detects an authorized Android device and prepares the session.
 2. GUI generates a fresh random per-session token and delivers it to Host and Android through a safe bootstrap channel (never plain argv/logs; see `docs/ARCHITECTURE.md` §6.3). The token enters `Delivered` only after Host has loaded it and Android has explicitly confirmed reading/acquiring it (`adb push` success alone does not count); Android must not start an authenticated connection before that confirmation.

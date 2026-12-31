@@ -1,14 +1,14 @@
 # JAndMac 协议测试向量（V1 基线）
 
-**状态：** V1 测试向量（M5-007B-02 已在 Swift XCTest 与 Android JUnit4 落地纯协议层自动化测试；M5-007B-03 已增加 Host AuthGate 单元测试与回环集成测试；M5-007C 已增加 GUI `GuiAuthSession` 状态机/状态行解析与 `HostProcess` stdin/stdout/stderr 管道测试（Host 56 tests + GUI 29 tests）；**Android 连接层 AUTH 首发与 Android Token 读取/ack 尚未接入**）
+**状态：** Git `main` `f77cced` 测试向量与自动化覆盖（2026-12-31 实测：Host XCTest 89/89、GUI XCTest 127/127、Android JUnit4 85/85，合计 301 用例全通过）。M5-007B/C/D 三端 AUTH/ERROR、Host `AuthGate`、GUI Token 交付与状态机、Android Token 文件/AUTH 首发/retry-exhausted 通知均已落地并有自动化测试；**M5-007D 真机场景 A–H、O1–O11 / T-01–T-25 实机验收仍待执行，不得据此宣称 V1 平台认证已通过验收。**
 **协议规范：** [`docs/PROTOCOL.md`](PROTOCOL.md)  
 **决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)  
-**实现设计与测试覆盖矩阵：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（§9 覆盖矩阵 T-01–T-22）
+**实现设计与测试覆盖矩阵：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（§9 覆盖矩阵 T-01–T-25）
 
 > 说明：
 > - 所有十六进制字节按线上顺序书写，多字节整数为大端。
-> - 标注【已实现】的合法消息两端可以收发；标注【V1 目标】的 `AUTH`/`ERROR` 已在 **M5-007B-02 纯协议层**实现（编解码/严格校验/分帧），M5-007B-03 起 **Host 侧 `Server`+`AuthGate` 已强制 AUTH**，M5-007C 起 **GUI 侧 Token 生成/stdin 交付/ACK/状态机已接入**；**Android 连接层 AUTH 首发与 Android Token 读取/ack 尚未接入**，真机端到端认证待 M5-007D，不得宣称三端认证已上线。
-> - 标注【拒绝】的向量已在 **M5-007B-02 纯协议层**自动化测试中按预期拒绝（长度、字段范围、尾随字节、方向、UTF-8、分帧边界）；消息顺序/状态向量 O1–O11 仍依赖后续连接层 AuthGate 实现。
+> - 标注【已实现】的合法消息两端可以收发；`AUTH`/`ERROR` 已在 **M5-007B-02 双端协议层**实现（编解码/严格校验/分帧），M5-007B-03 起 **Host 侧 `Server`+`AuthGate` 已强制 AUTH**，M5-007C 起 **GUI 侧 Token 生成/stdin 交付/ACK/状态机已接入**，M5-007D 起 **Android Token 文件读取/ACK 与 `Connection.kt` AUTH 首发已接入**。
+> - 标注【拒绝】的向量已在双端协议层与 Host 连接层自动化测试中按预期拒绝（长度、字段范围、尾随字节、方向、UTF-8、分帧边界）；消息顺序/状态向量 O1–O11 已在 Host `AuthGate`/集成测试覆盖，Android 稳态入站严格校验待审计 P2-6；全部场景待 M5-007D 真机验收。
 > - 字节串中的换行仅用于阅读分组；实际传输为连续字节流。
 
 ---
@@ -104,7 +104,7 @@ PONG: 85 00 00 00 08 00 00 00 00 00 0F 42 40
 87 00 00 00 06 01 00 80 00 40 00
 ```
 
-### 1.11 `AUTH`【纯协议层已实现并自动化验证；连接层未启用】
+### 1.11 `AUTH`【双端协议层与三端连接层已实现并自动化验证；真机验收待 M5-007D】
 
 `method=1`、`tokenLength=32 (0x0020)`、token 示例 `00 01 ... 1F`（32 字节）；载荷 `3+32=35 (0x23)` 字节。
 
@@ -112,7 +112,7 @@ PONG: 85 00 00 00 08 00 00 00 00 00 0F 42 40
 06 00 00 00 23 01 00 20 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 17 18 19 1A 1B 1C 1D 1E 1F
 ```
 
-### 1.12 `ERROR`【纯协议层已实现并自动化验证；连接层未启用】
+### 1.12 `ERROR`【双端协议层与认证/协议错误路径已实现并自动化验证；解码/编码器反馈待 M5-009】
 
 Host → Android：`code=0x0002 (AUTH_FAILED)`、消息 `"auth failed"`（11 = `0x000B` 字节）；载荷 `4+11=15 (0x0F)` 字节：
 
@@ -167,7 +167,7 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 | O2 | 未认证连接发 `TOUCH` | `03 00 00 00 07 00 00 01 80 00 40 00` | `ERROR(AUTH_REQUIRED)` 并断开；不得注入鼠标 |
 | O3 | `AUTH` 后未发 `HELLO` 直接发 `RESIZE`/`TOUCH` | `02 ...` / `03 ...` | 拒绝（`UNEXPECTED_MESSAGE 0x0012`）并清理 |
 | O4 | 流未建立（未收到 `CONFIG`）即发 `TOUCH` | `03 ...` | V1 拒绝并报错（不得注入） |
-| O5 | 连接后 5 秒内未完成 `AUTH` | （无消息） | `ERROR(AUTH_TIMEOUT 0x0003)` 并断开；M5-007A 决策（待审核）：不计入 Token 失败次数，但 `failureCount` 跨连接单调不重置，不得绕过 3 次失败限制（交错序列见 §2.1 与 T-08） |
+| O5 | 连接后 5 秒内未完成 `AUTH` | （无消息） | `ERROR(AUTH_TIMEOUT 0x0003)` 并断开；M5-007A 决策（已落地源码）：不计入 Token 失败次数，但 `failureCount` 跨连接单调不重置，不得绕过 3 次失败限制（交错序列见 §2.1 与 T-08） |
 | O6 | 同一 Token 在 3 个先后 TCP 连接上提交错误 `AUTH`（失败次数跨 TCP 连接累计） | 错误 token 的 `AUTH`（每次失败后 Host 关闭当前 TCP，客户端重新连接再试）×3 | 前 2 次各返回 `ERROR(AUTH_FAILED 0x0002)` 并只关闭当前连接，Token 保持 `Delivered`、失败次数保留并累计（重新连接不清零）；第 3 次返回 `ERROR(AUTH_FAILED)` + 关闭，Token 立即作废（`Invalidated`），后续即使正确 token 也拒绝，需 GUI 重新下发 |
 | O7 | 认证成功后连接断开，重连复用已消费的旧 Token | 旧 token 的 `AUTH`（认证已成功过，断线后重连） | 认证成功后的断开使旧 Token 立即失效；重连提交旧 token 返回 `ERROR(AUTH_FAILED)` 并关闭，不得用旧 token 建立会话，需 GUI 新 Token 并重新 `AUTH` |
 | O8 | 重复 `HELLO`（流已建立后） | `01 ...` | `ERROR(UNEXPECTED_MESSAGE)` 并断开/清理（不重复建屏） |
@@ -175,7 +175,7 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 | O10 | 并发认证：连接 A 处于 `Authenticating`（已连接、尚未完成认证）时连接 B 尝试使用同一 Token | 连接 A 保持未完成 `AUTH`；连接 B 连接（或发送相同 Token 的 `AUTH`） | Host 拒绝并发连接 B：`ERROR(AUTH_IN_PROGRESS 0x0004)` 并关闭 B；不计入该 Token 失败次数，不改变 Token 状态，不影响连接 A 继续认证成功；不能通过并发连接获得额外尝试次数。**后续行为：** A 认证成功 → 所有后续连接一律 `ERROR(AUTH_FAILED 0x0002)`（不再 `AUTH_IN_PROGRESS`）；A 5s 超时或认证完成前断开 → 释放认证槽、Token 退回 `Delivered`（计数不重置），后续连接重新竞争（对应 T-05、T-20） |
 | O11 | 认证成功后（`Authenticated`，连接仍存活），另一连接复用同一 Token | 新连接发送同一 Token 的 `AUTH` | 拒绝并关闭：`ERROR(AUTH_FAILED 0x0002)`（已消费 Token 不可复用）；原连接不受影响，Token 仍绑定原连接 |
 
-> O1–O11 依赖 M5-007 实现；当前 `35ae202` 尚无认证状态，上述顺序校验不成立，属已知缺口。Token 状态与生命周期规则见 `docs/PROTOCOL.md` §5.2、§5.2.1。
+> O1–O11 已由 M5-007B/C/D 在 Host `AuthGate`、GUI 与 Android AUTH 首发连接层落地并通过自动化测试；真机场景 A–H 与 O1–O11 实机验收仍待 M5-007D，Android 稳态入站严格校验待审计 P2-6。Token 状态与生命周期规则见 `docs/PROTOCOL.md` §5.2、§5.2.1。
 
 **组合交错序列说明（对应 T-08，基于 O5 / O6 / O9）：**
 
@@ -204,7 +204,7 @@ Android → Host：`code=0x0020 (DECODER_CONFIGURE_FAILED)`、消息 `"avc confi
 
 ## 4. 自动化测试落地要求（M5-007 任务）
 
-**M5-007B-02 已落地（纯协议层，各 20 个测试用例）：** Swift `host-mac/Tests/JAndMacProtocolTests/`（XCTest，`swift test --package-path host-mac --disable-sandbox`）；Kotlin `client-android/app/src/test/java/dev/jandmac/`（JUnit4，`:app:testDebugUnitTest`）。覆盖 1.1–1.12、1.2 拒绝、N1–N24、AUTH 固定 Token 双端逐字节一致、ERROR 长度 0/512/513 与非法 UTF-8、头大小端、零载荷、16 MiB 边界与超限、短读/粘包/跨包/EOF、未知类型、尾随字节与全部字段边界。**连接层 O1–O11、T-01..T-25 仍待后续子阶段实现与验收。**
+**自动化基线（Git `f77cced`，2026-12-31 实测）：** Swift `host-mac/Tests/JAndMacProtocolTests/`（89/89，XCTest，`swift test --package-path host-mac --disable-sandbox`）、`gui-mac/Tests/JAndMacGUITests/`（127/127，`swift test --package-path gui-mac --disable-sandbox`）；Kotlin `client-android/app/src/test/java/dev/jandmac/`（85/85，JUnit4，`:app:testDebugUnitTest`）。覆盖 1.1–1.12、1.2 拒绝、N1–N24、AUTH 固定 Token 双端逐字节一致、ERROR 长度 0/512/513 与非法 UTF-8、头大小端、零载荷、16 MiB 边界与超限、短读/粘包/跨包/EOF、未知类型、尾随字节与全部字段边界；Host `AuthGate`/回环集成与真实子进程 Token 重发、GUI `GuiAuthSession`/状态行、`HostProcess` 管道、Android `SessionTokenFile`/`AndroidAuthState`/`ConnectionAuth` 均有专门测试。**上述为源码级自动化验证；重连场景 A–H、O1–O11 / T-01–T-25 的真机验收仍待 M5-007D。**
 
 - 协议编解码函数应可在不启动网络/显示器的情况下进行单元测试（Swift + Kotlin 两端各自实现基于上述向量的编解码/校验测试）。
 - 至少覆盖：每条合法消息 round-trip；N1–N24；O1–O11；第 3 节分帧边界（可用内存管道/ByteArrayInputStream/流式测试）；`Length` 上限边界；错误码/`ERROR` 文本长度上限。

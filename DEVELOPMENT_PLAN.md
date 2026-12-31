@@ -43,15 +43,17 @@ The project will not attempt to implement every planned feature in the first rel
 
 Each task must produce a verifiable result.
 
-## 1.3 Current Baseline and Status (2026-12-30)
+## 1.3 Current Baseline and Status (2026-12-31, Git `main` `f77cced`)
 
-- The repository at Git `main` `35ae202` already contains a functioning prototype whose feature scope is ahead of the original plan (roughly late-M4 / M5 prototype). It is the baseline going forward; do not restart from zero or re-port MacExtend.
-- **M0-001** (reference analysis): DONE — `docs/REFERENCE_ANALYSIS.md`, `docs/IMPLEMENTATION_GAP_REPORT.md`.
+- The repository originated from the `35ae202` functioning prototype (roughly late-M4 / M5 prototype) and is now at `f77cced` with M5-007 implementation and cursor/input/FPS fixes; do not restart from zero or re-port MacExtend. `f77cced` is synced with `origin/main` with a clean working tree; automated test baseline: Host 89/89, GUI 127/127, Android 85/85 (301 tests, all passing).
+- **M0-001** (reference analysis): DONE — `docs/REFERENCE_ANALYSIS.md`, `docs/IMPLEMENTATION_GAP_REPORT.md` (dated snapshots).
 - **M0-002** (original MacExtend runtime test): **WAIVED / EXEMPT** by the project owner; it is no longer a blocking condition for subsequent JAndMac development.
-- **M0-003** (technical direction review / architecture confirmation): DONE — `docs/M0-003-TECHNICAL-REVIEW.md`; decisions recorded in `docs/adr/0001-v1-technical-baseline.md`; architecture and SPEC updates delivered under M0-004.
-- **M0-004** (documentation synchronization): STATUS as tracked in this document's task list below; documentation baseline updated (SPEC, PROTOCOL, ARCHITECTURE, ADR, test vectors, README, BUILDING, AGENTS, PLAN). No source/build/script changes.
-- **M5-007A** (protocol implementation design freeze): DONE as design, pending project-owner review. Deliverable `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`; freezes AUTH state machines, Token lifecycle/failure/timeout/TTL, secure delivery with confirmation, reconnect scenarios A–H, ERROR rules, pre-auth side-effect isolation and test matrix. No source/build/script changes and no Git commit.
-- The original implementation milestones M1–M5 are **not retroactively marked DONE** here. Verification gaps, per-item status, and known issues are documented in `docs/IMPLEMENTATION_GAP_REPORT.md` and `docs/M0-003-TECHNICAL-REVIEW.md`. Remaining V1 hardening work is planned as M5-007 through M5-010 below.
+- **M0-003** (technical direction review / architecture confirmation): DONE — `docs/M0-003-TECHNICAL-REVIEW.md` (dated `35ae202` snapshot); decisions recorded in `docs/adr/0001-v1-technical-baseline.md`; architecture and SPEC updates delivered under M0-004.
+- **M0-004** (documentation synchronization): DONE as baseline documentation; live status markers in `AGENTS.md`, `DEVELOPMENT_PLAN.md`, `SPEC.md`, `README.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/BUILDING.md`, `docs/PROTOCOL-TEST-VECTORS.md` are kept aligned with `f77cced`. Dated review/audit documents retain their historical baselines.
+- **M5-007A** (protocol implementation design freeze): DONE as design and implemented by M5-007B/C/D source commits (`4a9732a` → `1002ccd`). Deliverable `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` (dated design snapshot); freezes AUTH state machines, Token lifecycle/failure/timeout/TTL, secure delivery with confirmation, reconnect scenarios A–H, ERROR rules, pre-auth side-effect isolation and test matrix. Open decisions Q2/Q3 still require owner decision / physical-device evidence.
+- **M5-007B/C/D source implementation**: DONE in code (v3 AUTH/ERROR codecs + strict validation, Host `AuthGate`, GUI Token delivery/ACK/status, Android token file + AUTH-first handshake + retry-exhausted notice, Host stdout identity markers). **M5-007D physical-device acceptance (scenarios A–H, O1–O11/T-01–T-25 on OPD2413) is NOT DONE**; only the `push → delete Token → ACK → cleanup` path has a recorded OPD2413 check. Do not claim V1 authentication release readiness before full device acceptance.
+- **Cursor/input/FPS architecture audit** (`docs/architecture/CURSOR_INPUT_FPS_AUDIT.md`, `b14ff36`): DONE; P0-1 and P1-1 fixed and committed (`f679634`, `1732c24`, `6711af0`, `b3a377d`, `f77cced`). Remaining audit items: P1-2/P1-6, P1-3, P1-4, P1-5, P2-1..P2-6, P3-2/P3-3 (P3-1 is resolved by this status synchronization).
+- The original implementation milestones M1–M5 are **not retroactively marked DONE** here. Verification gaps, per-item status, and known issues are documented in `docs/IMPLEMENTATION_GAP_REPORT.md` and `docs/M0-003-TECHNICAL-REVIEW.md`. Remaining V1 hardening work is planned as M5-007D acceptance and M5-008 through M5-010 below.
 - Wi-Fi / `Transport` abstraction / `QUALITY` remain **M6 / V1.5**; stylus / keyboard / clipboard / multi-device remain **M7 / V2+**.
 
 ---
@@ -604,7 +606,7 @@ Acceptance:
 - Invalid messages are rejected with the specified `ERROR`/cleanup behavior and covered by tests.
 - Partial TCP reads and multiple messages in one TCP read are handled correctly.
 - Large payloads are bounded at 16 MiB and validated before allocation.
-- Note: the `35ae202` baseline already implements the 5-byte framing and core messages, but not AUTH/ERROR or final strict validation; those remaining V1 requirements are tracked in M5-007.
+- Note: the imported `35ae202` baseline already implemented the 5-byte framing and core messages, but not AUTH/ERROR or final strict validation. M5-007B/C/D have since added those capabilities; remaining validation gaps (Android steady-state strict parsing, CONFIG layout negotiation) are tracked in the cursor/input/FPS audit P2-6 and M5-008.
 
 ## M3-004: Android MediaCodec Decoder
 
@@ -915,11 +917,11 @@ Baseline status: README, BUILDING and the protocol/architecture/ADR/test-vector 
 
 Priority: High — recommended next implementation task (requires separate user authorization; do not start automatically).
 
-**M5-007A (design freeze, complete, pending review):** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md) freezes the three-end state machines, Token delivery/confirmation, failure/timeout/TTL decisions, reconnect scenarios A–H, ERROR handling and test matrix. Do not start implementation until the project owner reviews and approves M5-007A. The remaining work is split into sequential sub-tasks:
+**M5-007A (design freeze, complete; source implemented by B/C/D):** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md) freezes the three-end state machines, Token delivery/confirmation, failure/timeout/TTL decisions, reconnect scenarios A–H, ERROR handling and test matrix. It remains a dated design snapshot (Q2/Q3 open decisions require owner/device evidence).
 
-- **M5-007B** — protocol layer & AUTH core (strict validation, AUTH/ERROR codecs, Host AuthGate/TokenEntry/RejectOnly, Android AUTH-first & ERROR parsing, CONFIG layout negotiation, unit tests).
-- **M5-007C** — Token secure delivery & three-end orchestration (GUI CSPRNG + stdin pipe, 0600 temp file + `adb push` + ack + `DELIVERED`, Android token read/ack, GUI auth state & bounded redelivery).
-- **M5-007D** — protocol integration & OPD2413 device acceptance (scenarios A–H, vectors O1–O11/N1–N24, log token scan, status marker updates).
+- **M5-007B** — DONE in code: v3 strict validation, AUTH/ERROR codecs, Host `AuthGate`/`TokenInputReader`, pre-auth side-effect isolation (`4a9732a`, `5bca6d9`, `16e8599`, `6374390`); automated Host + Android protocol/vector tests pass. Android steady-state strict parsing remains P2-6.
+- **M5-007C** — DONE in code: GUI CSPRNG + stdin pipe delivery, `TOKEN_LOADED`/`TOKEN_DELIVERED` ACK, token-free stdout status lines, generation/attempt isolation, bounded redelivery (`2ae1113`, `4ecc815`, `d286b84`, `662d36e`); real-Host subprocess redelivery tests pass.
+- **M5-007D** — SOURCE DONE, DEVICE ACCEPTANCE PENDING: Android `SessionTokenFile` (0600 push / read-delete / ACK), `AndroidAuthState` + `Connection` AUTH-first handshake and `AUTH_RETRY_EXHAUSTED` notice, GUI ack gate/retry-exhausted recovery, Host stdout identity markers (`abf3baa` → `1002ccd`). Recorded OPD2413 check covers only `push → delete Token → ACK → cleanup`; scenarios A–H, vectors O1–O11/T-01–T-25, log token scan and long-session checks still require physical-device acceptance.
 
 Scope:
 
@@ -1202,12 +1204,12 @@ Stop and wait for user approval.
 
 # 13. Next Execution Task
 
-Historical first task (M0-001: Repository Inspection and MacExtend Source Analysis) is complete; M0-002 is waived; M0-003 is complete; M0-004 documentation synchronization is awaiting project-owner review.
+Historical tasks M0-001/M0-003/M0-004 are complete; M0-002 is waived; M5-007A/B/C and M5-007D source implementation are complete at `f77cced`, with live documentation status aligned to that baseline. P0-1 and P1-1 from the cursor/input/FPS audit are fixed.
 
-After M0-004 is accepted, the recommended next execution task is:
+Recommended next tasks, in order (each requires separate user authorization; do not start automatically):
 
-**M5-007: Protocol v3 Hardening and USB Session Authentication**
+1. **Audit E.1 — P1-6 + P1-2 / P1-4**: bound and coalesce the Host `Server` write queue (single latest CURSOR slot, priority for ERROR/BYE/CONFIG), add client fd write timeout, and serialize TOUCH with RESIZE/display generation. Keep the V3 5-byte header and single TCP connection.
+2. **M5-007D physical-device acceptance**: execute reconnect scenarios A–H, O1–O11 / T-01–T-25 on the OPD2413 baseline, scan logs for plaintext tokens, and decide open Q2/Q3 before claiming V1 authentication readiness.
+3. **M5-008 / M5-009 / M5-010**: session state/recovery and Android status UI, codec fallback/feedback, then final V1 baseline acceptance including 1/4/8-hour stability and 60/90/120 FPS measurements.
 
-Do not start it automatically. Wait for explicit user authorization.
-
-Before starting, read `AGENTS.md`, `SPEC.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL-TEST-VECTORS.md`, and the M5-007 scope above; inspect the current `Protocol.swift`, `Server.swift`, `Session.swift`, `Protocol.kt`, `Connection.kt`, and the GUI launch/token bootstrap paths. Confirm the token bootstrap mechanism and verification plan on the target device before implementation.
+Before starting any of these, read `AGENTS.md`, `SPEC.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL-TEST-VECTORS.md`, `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` and the relevant scope above; inspect the corresponding Swift/Kotlin sources.

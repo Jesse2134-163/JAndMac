@@ -1,8 +1,8 @@
 # JAndMac 协议规范（V1 线协议基线）
 
-**状态：** V1 目标规范（基于 2026-12-30 M0-003 技术决策；由 M0-004 文档同步落盘）  
-**对应代码基线：** Git `main` 提交 `6374390` + M5-007C 未提交修改（M5-007B-02 纯协议层 + M5-007B-03 macOS Host 侧 AuthGate/Token 生命周期/认证前副作用隔离 + M5-007C GUI Token CSPRNG 生成 → stdin 管道交付 → `TOKEN_LOADED`/`TOKEN_DELIVERED` ACK、`DELIVERED`/`INVALIDATE` 控制、`AUTH_OK`/`SESSION_ONLINE` 状态读取与 generation/attempt 隔离已实现；**Android `Connection.kt` AUTH 首发与 Android Token 读取仍待 M5-007D**）
-**决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)  
+**状态：** V1 线协议规范（基于 2026-12-30 M0-003 技术决策；状态同步于 2026-12-31 Git `main` `f77cced`）
+**对应代码基线：** Git `main` 提交 `f77cced`（与 `origin/main` 同步、工作区干净）。M5-007B/C/D 三端源码均已实现 AUTH/ERROR 与严格校验；自动化基线 Host 89/89、GUI 127/127、Android 85/85 全通过。**M5-007D 真机场景 A–H 与全链路验收仍待完成；Android 稳态入站严格校验与 CONFIG 协商解析仍待审计 P2-6；解码失败反馈与 HEVC→H.264 运行时回退待 M5-009。**
+**决策依据：** [`docs/adr/0001-v1-technical-baseline.md`](adr/0001-v1-technical-baseline.md)、[`docs/M0-003-TECHNICAL-REVIEW.md`](M0-003-TECHNICAL-REVIEW.md)（历史决策快照）
 **测试向量：** [`docs/PROTOCOL-TEST-VECTORS.md`](PROTOCOL-TEST-VECTORS.md)  
 **M5-007 实现设计：** [`docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md`](M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md)（冻结 AUTH 状态机、Token 失败/超时/TTL、安全交付与重连时序；不改变本文件线格式与已确认规则）
 
@@ -10,13 +10,14 @@
 >
 > 本文件区分两种内容：
 >
-> - **【已实现】**：当前代码基线（`4a9732a`）中 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Connection.kt` 已经具备的行为。
-> - **【V1 目标】**：M0-003 已决策、但截至本文件编写时**尚未实现**的 V1 要求（AUTH 连接层状态机、CONFIG 布局协商、解码失败反馈与运行时回退等）。
-> - **纯协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已完成并有自动化测试。
+> - **【已实现】**：当前代码基线（`f77cced`）中 `Protocol.swift` / `Protocol.kt` / `Server.swift` / `Session.swift` / `Connection.kt` / `GuiAuthSession.swift` / `AndroidAuthState.kt` 已经具备的行为（以自动化测试为证据）。
+> - **【V1 目标/待验收】**：M0-003 已决策、但仍待真机验收或尚未实现的要求（M5-007D 场景 A–H、Android 稳态严格校验与 CONFIG 协商解析 P2-6、解码失败反馈与运行时回退 M5-009、会话状态机与队列有界化 M5-008）。
+> - **双端协议层已实现（M5-007B-02）**：`Protocol.swift` / `Protocol.kt` 的 AUTH/ERROR 编解码、v3 严格校验与 5 字节头分帧已完成并有自动化测试。
 > - **Host 侧 AUTH 已启用（M5-007B-03）**：`Server.swift` + `AuthGate.swift` 已强制 AUTH（从 stdin 管道读取 32B Token 首行与 `DELIVERED`/`INVALIDATE` 控制行；唯一认证槽、常数时间比较、5s 绝对 deadline、跨连接 3 次失败作废、30s TTL、认证成功即消费并绑定连接、认证前不调用 `Session` / 不建屏 / 不采集 / 不创建编码器 / 不处理输入）。
-> - **GUI ↔ Host Token 交付已启用（M5-007C）**：`gui-mac` 使用 `SecRandomCopyBytes` 生成 32 字节 Token（不落日志/配置/argv/env），通过继承 stdin 管道首行写入 64 hex；只在收到当前 Host 实例/attempt 的 `TOKEN_LOADED` ACK 后才写 `DELIVERED`；解析 Host stdout 的 token-free 状态行（`AUTH_OK` 只进入 authenticated，`SESSION_ONLINE` 才设置 `.running`）；10s 交付超时、30s TTL、`INVALIDATE` 生命周期与 generation/attempt 隔离已实现。**Android `Connection.kt` 仍以 HELLO 首发且不读取 Token，端到端真机投屏与 Android 文件 ack 交付需待 M5-007D；不得宣称 Android 认证链路已完成。** 下文历史条目中"连接层尚未接入/尚未启用 AUTH"均特指 Android 侧。
+> - **GUI ↔ Host Token 交付已启用（M5-007C）**：`gui-mac` 使用 `SecRandomCopyBytes` 生成 32 字节 Token（不落日志/配置/argv/env），通过继承 stdin 管道首行写入 64 hex；只在收到当前 Host 实例/attempt 的 `TOKEN_LOADED` ACK 后才写 `DELIVERED`；解析 Host stdout 的 token-free 状态行（`AUTH_OK` 只进入 authenticated，`SESSION_ONLINE` 才设置 `.running`）；10s 交付超时、30s TTL、`INVALIDATE` 生命周期与 generation/attempt 隔离已实现。
+> - **Android 侧 AUTH 已接入（M5-007D 源码）**：`SessionTokenFile.kt` 读取即删除并写仅含 `sessionID` 的 ack，`AndroidAuthState.kt` + `Connection.kt` 以 `AUTH` 首发并在首条 Host 消息上执行严格 v3 校验以确认认证，支持 `AUTH_RETRY_EXHAUSTED` 内部通知；GUI 侧已接入 ACK 门控与有界重发。**OPD2413 真机仅记录 `push → 删除 Token → ACK → 清理` 单项验证，重连场景 A–H 与日志无明文 Token 扫描待 M5-007D；稳态入站严格校验与按协商解析 CONFIG 仍待 P2-6。不得据此宣称 V1 平台认证已通过验收。**
 >
-> 阅读或实现时不得把【V1 目标】当作现有能力，也不得未经任务授权直接修改源码。协议实现任务完成后，应把对应条目标记为【已实现】。
+> 阅读或实现时不得把【V1 目标/待验收】当作已通过平台验收的能力，也不得未经任务授权直接修改源码。
 
 ---
 
@@ -65,7 +66,7 @@ V1 引入 `AUTH` 作为 v3 会话的强制首步（§6.1、§5.2）：
 
 - **v3 连接路径：** Android v3 连接后先完成 `AUTH`；认证成功后发送 `HELLO`（`version = 3`）。Host 仅在认证通过后接受 v3 `HELLO`，并以 v3 布局发送 `CONFIG`。Android v3 只把已成功完成 `AUTH` 握手的 Host 视为 v3 对端；如果 `AUTH` 被拒绝、连接关闭或收到错误，必须报告认证/版本错误并停止重试，不得进入 `CONFIG` 解析。
 - **旧客户端（v1/v2）：** V1 正式产品不再提供兼容路径；Host 纯协议层严格按 v3 解析 `HELLO` 与 `CONFIG`，`version != 3` 返回 `UNSUPPORTED_VERSION`，无未认证调试/降级通道。
-- **旧 Host：** 历史旧 Host 不认识 `AUTH` 类型，收到 `AUTH` 会报未知类型并断开（或直接关闭连接）。Android v3 必须把这种情况视为“Host 不支持 v3/V1”，显示明确错误，**不得**尝试用 v1/v2 布局继续解析。当前 `Connection.kt`（截至 `4a9732a`）仍按本地 `VERSION=3` 解析 `CONFIG`，这是待修复缺陷，不是目标行为（纯协议层已提供严格 v3 解析函数，连接层尚未接入）。
+- **旧 Host：** 历史旧 Host 不认识 `AUTH` 类型，收到 `AUTH` 会报未知类型并断开（或直接关闭连接）。Android v3 必须把这种情况视为“Host 不支持 v3/V1”，显示明确错误，**不得**尝试用 v1/v2 布局继续解析。当前 `Connection.kt` 的稳态入站仍按本地 `VERSION=3` 判断 `CONFIG` 布局，这是待修复缺陷（审计 P2-6），不是目标行为（纯协议层已提供严格 v3 解析函数，尚需在稳态路径接入）。
 
 ### 3.2 版本号位置
 
@@ -121,9 +122,9 @@ u8  capabilities   能力位：bit0 = 独立光标覆盖层（CURSOR）
 - 载荷长度：**v3 精确 11 字节**；v2 历史路径为 11 字节（含 `capabilities`）；v1 历史路径为 10 字节（无 `capabilities`，Host 视为 0）。
 - 字段语义与约束（V1 严格校验目标见 §7）：`width/height ∈ 64...8192`，`dpi ∈ 72...1000`，`maxFps ∈ 1...240`，`codecMask ∈ {0x01, 0x02, 0x03}`（至少声明一种硬件解码能力，未知位为 0），`capabilities` 仅允许 `bit0`（其余位为 0）。
 - V1 能力范围：`HELLO` 只上报像素尺寸、DPI、最大帧率、硬件解码 codec 掩码与光标能力位。完整的解码 profile/level 能力库、设备型号/Android 版本等字段延后到 V1.5/M6；V1 通过目标分辨率/基础编码能力校验与运行时失败反馈（`ERROR` + H.264 回退）处理设备差异（见 `docs/ARCHITECTURE.md` §8）。
-- **纯协议层实现状态（M5-007B-02）：** `Protocol.swift` / `Protocol.kt` 已按 v3 严格解析 `HELLO`（精确 11 字节、全字段范围、拒绝尾随字节，`version != 3` 返回 `UNSUPPORTED_VERSION`）；CONFIG 仅按 v3 布局解析。**连接层 `Server.swift` / `Connection.kt` 尚未接入 AUTH 与严格校验，不能据此宣称 AUTH 已在连接中启用。**
+- **实现状态（`f77cced`）**：`Protocol.swift` / `Protocol.kt` 已按 v3 严格解析 `HELLO`（精确 11 字节、全字段范围、拒绝尾随字节，`version != 3` 返回 `UNSUPPORTED_VERSION`）；CONFIG 仅按 v3 布局解析。Host `Server.swift` 已通过 `parseIncoming` 接入严格校验，Android `Connection.kt` 首条 Host 消息经 `parseHostMessage` 严格校验；Android 稳态入站严格解析仍待审计 P2-6。
 
-### 5.2 `AUTH`（`0x06`，A→H）【纯协议层编解码已实现（M5-007B-02）；连接层 AuthGate 尚未启用；V1 必须】
+### 5.2 `AUTH`（`0x06`，A→H）【三端源码已实现（M5-007B/C/D）；真机场景 A–H 验收待 M5-007D】
 
 ```text
 u8  method         认证方式；V1 仅定义 1 = per-session bearer token
@@ -134,14 +135,14 @@ u8  token[32]      Token 原始字节（不得为可打印日志而编码进协�
 - 载荷长度：method=1 时精确为 `1 + 2 + 32 = 35` 字节。
 - 规则：
   1. Android 建立 TCP 连接后**必须首先发送 `AUTH`**，之后才允许发送任何其他消息。
-  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。认证阶段使用 5 秒 AUTH 超时；认证成功后的连接读超时沿用 §6.3 的 3 秒。**M5-007A 决策（待人工审核）：认证超时与认证完成前连接关闭均不计入 Token 失败次数，且 `failureCount` 跨连接单调不重置；合法格式的错 Token 在读取解析瞬间即计次，因此不得通过反复超时或断开绕过 3 次失败限制。** 交错场景须按此判定：2 次合法格式错 Token（`failureCount=2`）→ 任意次 AUTH 超时/认证前断开（仍为 2）→ 第 3 次合法格式错 Token（`failureCount=3`，Token 作废）→ 后续正确 Token 亦以 `AUTH_FAILED` 拒绝（对应 T-08）。详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4、§9。
+  2. Host 从 TCP `accept` 成功起计时，**5 秒内**必须收到合法 `AUTH`；超时发送 `ERROR(0x0003 AUTH_TIMEOUT)` 并关闭连接。认证阶段使用 5 秒 AUTH 超时；认证成功后的连接读超时沿用 §6.3 的 3 秒。**M5-007A 决策（已落地于 M5-007B/C/D 源码；Q2/Q3 仍待人工决策/真机证据）：认证超时与认证完成前连接关闭均不计入 Token 失败次数，且 `failureCount` 跨连接单调不重置；合法格式的错 Token 在读取解析瞬间即计次，因此不得通过反复超时或断开绕过 3 次失败限制。** 交错场景须按此判定：2 次合法格式错 Token（`failureCount=2`）→ 任意次 AUTH 超时/认证前断开（仍为 2）→ 第 3 次合法格式错 Token（`failureCount=3`，Token 作废）→ 后续正确 Token 亦以 `AUTH_FAILED` 拒绝（对应 T-08）。详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4、§9。
   3. Host 使用常数时间比较校验 token；`AUTH` 成功前**不得**创建/修改虚拟显示器、启动采集或编码、接受 `TOUCH`/`RESIZE`/`HELLO` 等任何有副作用的操作。**认证失败不得触发旧协议降级或任何绕过认证的路径。**
   4. **失败计数：** 每个 Token 最多允许 **3 次认证尝试**（至多 3 次认证失败）。Host 对已处于 `Delivered`/`Authenticating` 的 Token 比较一个格式合法的 `AUTH`（`method=1`、`tokenLength=32`）且 token 不匹配时，计 1 次认证失败。认证失败后 Host 发送 `ERROR(0x0002 AUTH_FAILED)` 并关闭**当前 TCP 连接**，但**不立即使 Token 失效**；失败次数由 Host 在内存中跨 TCP 连接累计，重新连接不会清零。第 **3 次**认证失败后 Token **立即作废（Invalidated）**，后续即使发送正确 Token 也以 `AUTH_FAILED` 拒绝（不再计入失败次数，状态保持 `Invalidated`），必须由 GUI 生成新 Token。畸形 `AUTH` 按协议错误（`MALFORMED_MESSAGE`）拒绝，不计入失败次数。
   5. **并发认证与认证槽后续行为：** 同一个 Token 同一时间只允许一个尚未完成认证的 TCP 连接（唯一认证槽）。已有连接 A 处于 `Authenticating` 时，Host 必须拒绝其他并发认证连接（可直接拒绝认证期间到达的新连接，无需等待其发送 `AUTH`）：发送 `ERROR(0x0004 AUTH_IN_PROGRESS)` 并关闭，**不计入该 Token 的失败次数**，不改变 Token 状态，也不影响 A 继续认证；`AUTH_IN_PROGRESS` 全程不计失败次数。认证槽结果决定后续连接行为：① **A 认证成功** → Token 转为 `Authenticated` 并消费、绑定 A，此后所有其他连接（含并发在途）一律以 `ERROR(0x0002 AUTH_FAILED)` 拒绝并关闭，**不再返回 `AUTH_IN_PROGRESS`**，不影响 A；② **A 5 秒超时或认证完成前断开** → 释放认证槽、Token 退回 `Delivered`（失败计数不重置），后续连接才允许重新竞争唯一认证槽。并发拒绝不得被用来绕过 3 次失败限制（被拒绝的连接不获得认证尝试）。
   6. **认证成功与消费：** `AUTH` 校验成功后 Token 立即标记为已消费（`Authenticated`）并绑定到该成功的 TCP 连接；其他 TCP 连接不得再次使用同一 Token（以 `AUTH_FAILED` 拒绝并关闭该连接，不改变 Token 状态，也不影响已绑定连接）。认证成功后的连接正常断开、Host 停止、GUI 停止或会话结束时，Token 立即失效（`Invalidated`），后续重连必须由 GUI 生成并安全下发新 Token。**认证失败导致 TCP 关闭与认证成功后的连接断开是两种情况：前者在未达到 3 次前不使 Token 失效，后者立即使已消费的 Token 失效。**
   7. **生成与交付：** Token 为 GUI 生成的 32 字节（256 bit）随机凭据，采用 CSPRNG；这里“会话”指单个 Token 从生成到失效的生命周期，GUI 一次投屏会话中的每次（重）连接都必须生成新 Token，同一时刻至多一个有效 Token；GUI 生成新 Token 时旧 Token 立即失效。仅当 Host 已载入 Token 且 Android 已明确确认读取/取得该 Token 后才进入 `Delivered`；`adb push` 成功不等于 Android 已读取。Android 在确认取得 Token 前不得发起认证连接。
-  8. **Android 断线重连：** Android 检测到已建立的 TCP 连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 状态等待 GUI 下发新 Token。GUI 生成新的随机 Token 并按安全方式交付，收到 Android 明确的读取确认后才允许 Android 发起新的 TCP 连接；新连接必须重新执行 `AUTH`。交付或重新连接超时后 Android 进入 `Error` 并显示明确错误。**M5-007A 决策（待人工审核）：交付超时 10 秒；GUI→Host 经继承 stdin 管道，GUI→Android 经 0600 临时文件 + `adb push` 到应用专属外部目录，Android 读删后写非敏感 `sessionID` ack，GUI 校验 ack 后向 Host 发 `DELIVERED` 控制行**；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §5。等待新 Token 期间不得发起 TCP 连接；持有新 Token 后可使用现有 1 秒重连节奏发起新的认证连接。不得复用已经消费或失效的 Token。
-  9. **Token 有效期：** **M5-007A 决策（待人工审核）：增加绝对 TTL 30 秒**，从 `Created`（GUI 生成 / Host 载入）起算，仅约束未消费状态（`Created/Delivered/Authenticating`），`Authenticated` 后立即停止计时；到期即 `Invalidated` 并输出 `AUTH_TOKEN_EXPIRED`。该 TTL 不改变线格式、不缩短已认证连接的 10 秒虚拟显示器宽限；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4 决策 5。
+  8. **Android 断线重连：** Android 检测到已建立的 TCP 连接断开或收到认证失败后，立即停止使用旧 Token（不得用旧 Token 自动重试），进入 `Reconnecting` 状态等待 GUI 下发新 Token。GUI 生成新的随机 Token 并按安全方式交付，收到 Android 明确的读取确认后才允许 Android 发起新的 TCP 连接；新连接必须重新执行 `AUTH`。交付或重新连接超时后 Android 进入 `Error` 并显示明确错误。**M5-007A 决策（已落地于 M5-007B/C/D 源码；Q2/Q3 仍待人工决策/真机证据）：交付超时 10 秒；GUI→Host 经继承 stdin 管道，GUI→Android 经 0600 临时文件 + `adb push` 到应用专属外部目录，Android 读删后写非敏感 `sessionID` ack，GUI 校验 ack 后向 Host 发 `DELIVERED` 控制行**；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §5。等待新 Token 期间不得发起 TCP 连接；持有新 Token 后可使用现有 1 秒重连节奏发起新的认证连接。不得复用已经消费或失效的 Token。
+  9. **Token 有效期：** **M5-007A 决策（已落地于 M5-007B/C/D 源码；Q2/Q3 仍待人工决策/真机证据）：增加绝对 TTL 30 秒**，从 `Created`（GUI 生成 / Host 载入）起算，仅约束未消费状态（`Created/Delivered/Authenticating`），`Authenticated` 后立即停止计时；到期即 `Invalidated` 并输出 `AUTH_TOKEN_EXPIRED`。该 TTL 不改变线格式、不缩短已认证连接的 10 秒虚拟显示器宽限；详见 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` §4 决策 5。
   10. Token 不得写入普通日志、错误消息（`ERROR` 的文本不得回显 token）、`ps` 可见的普通命令行参数、不受限制的环境变量或持久化配置。
 - Token 的安全传递方式、读取确认与引导流程见 `docs/ARCHITECTURE.md` §6.3；此处只规定线上格式与生命周期规则。
 - 不要求 `AUTH` 的独立成功 ACK：认证成功后 Android 直接发送 `HELLO`；Host 若拒绝则发 `ERROR` 并关闭。
@@ -171,9 +172,9 @@ Authenticated ──连接断开 / Host 停止 / GUI 停止 / 会话结束 / GUI
 ```
 
 - 状态与失败计数仅保存在 GUI/Host 内存中，不持久化；`Invalidated` 后记录可丢弃。
-- Token 绝对 TTL（30 秒）、交付超时（10 秒）、认证超时/认证完成前断开是否计次（均不计入，但计数不重置）以及安全交付确认机制，已由 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` 冻结为待人工审核的实现决策；上述线格式与已确认规则不变。
+- Token 绝对 TTL（30 秒）、交付超时（10 秒）、认证超时/认证完成前断开是否计次（均不计入，但计数不重置）以及安全交付确认机制，已由 `docs/M5-007A-PROTOCOL-IMPLEMENTATION-DESIGN.md` 冻结并由 M5-007B/C/D 落地；上述线格式与已确认规则不变。
 
-### 5.3 `CONFIG`（`0x81`，H→A）【已实现：v1/v2/v3；V1 正式基线：v3】
+### 5.3 `CONFIG`（`0x81`，H→A）【v3 布局已实现；V1 正式基线仅 v3】
 
 v3 布局（V1 正式基线）：
 
@@ -261,7 +262,7 @@ u16 y             归一化 Y，0...65535
 - 载荷长度：精确 0 字节。
 - Host 在正常关闭（SIGINT/SIGTERM/停止投屏）、或需要终止会话时发送，然后停流并清理；Android 收到后关闭连接并进入 `Reconnecting`/`Error` 状态，取得新的每会话 Token 前不得复用旧凭据重连（见 §5.2、V1 目标）。Android 主动结束不发送 `BYE`，由 TCP 关闭表达。
 
-### 5.11 `ERROR`（`0x07` A→H / `0x83` H→A）【纯协议层编解码已实现（M5-007B-02）；连接层尚未启用；V1 最小错误反馈必须】
+### 5.11 `ERROR`（`0x07` A→H / `0x83` H→A）【编解码与认证/协议错误路径已实现；解码/编码器反馈待 M5-009】
 
 ```text
 u16 code           错误码（见下表）
@@ -340,7 +341,7 @@ Android                      TCP 连接                      Host
 | 流已启动（收到 `CONFIG`） | `PING`、`RESIZE`、`TOUCH`、`KEYFRAME_REQUEST`、`ERROR` | 任意新 `HELLO` 视为协议错误 |
 | 关闭中 / 已关闭 | 不再处理；丢弃/关闭 | 清理连接资源与回调；Token 是否失效按 §5.2（认证失败后关闭当前连接在累计 < 3 次时不作废 Token；认证成功后断开/停止/结束才立即失效） |
 
-- 当前连接层实现（`Server.swift` / `Session.swift` / `Connection.kt`，截至 `4a9732a`）：无认证状态；`Session.received` 在 `HELLO` 前即可接受 `TOUCH`/`RESIZE`；除全局 16 MiB 外无逐消息校验。纯协议层（`Protocol.swift` / `Protocol.kt`）的严格校验与 AUTH/ERROR 编解码已完成（M5-007B-02），但尚未接入连接层；以上矩阵为 V1 连接层实现目标。
+- 当前连接层实现（`f77cced`）：Host `Server.swift` + `AuthGate.swift` 已强制 AUTH 并通过 `parseIncoming` 执行严格校验，认证前不进入 `Session`（不会接受 `TOUCH`/`RESIZE`）；Android `Connection.kt` 已 AUTH 首发并对首条 Host 消息执行 `parseHostMessage` 严格校验，但稳态入站仍为手写解析（审计 P2-6）。上表顺序矩阵已由 M5-007B/C/D 在连接层落地；重连场景 A–H 待 M5-007D 真机验收。
 
 ### 6.3 超时与保活（现状与目标）
 
@@ -413,19 +414,19 @@ V1 必须对每条入站消息实施以下校验；任一项不满足即视为�
 
 ---
 
-## 11. 当前实现与 V1 目标差异清单（纯协议层 M5-007B-02 后）
+## 11. 当前实现与 V1 目标差异清单（Git `f77cced`，2026-12-31）
 
 | 项目 | 当前实现 | V1 目标（本规范） | 处理任务（计划） |
 |---|---|---|---|
-| `AUTH` / `ERROR` 编解码 | **纯协议层已实现**（35B AUTH / 4+M ERROR、错误码与方向校验、严格 UTF-8），有双端自动化向量测试；**连接层未启用** | 必须，连接层认证前无副作用；Token 生命周期、跨 TCP 失败计数、成功消费、并发拒绝与断线重连规则见 §5.2 / §5.2.1 | 连接层：M5-007B 后续子阶段 |
-| 严格校验与分帧 | **纯协议层已实现**（§7 字段/长度/尾随字节校验、5 字节头与 16 MiB 分帧纯函数 + 自动化测试）；`Server.swift` / `Connection.kt` 实际收包流程未修改，仍仅全局 16 MiB 与少量最小长度检查 | §7 全量校验 + 测试向量在连接层生效 | 连接层：M5-007B 后续子阶段 |
-| CONFIG 布局协商 | Android 用本地 `VERSION=3` 判断；旧 Host 不兼容 | §3.1：按协商版本/布局；不支持明确拒绝 | M5-007 |
+| `AUTH` / `ERROR` 编解码与连接层认证 | **三端源码已实现**（35B AUTH / 4+M ERROR；Host `AuthGate` 强制认证、GUI stdin 交付与 ACK、Android AUTH 首发与 retry-exhausted 通知；Token 生命周期/跨 TCP 失败计数/并发拒绝见 §5.2 / §5.2.1），自动化 301 用例通过 | 认证前无副作用；重连场景 A–H 与日志无明文 Token 扫描通过实机验收 | M5-007D 真机验收 |
+| 严格校验与分帧 | **双端协议层与 Host 连接层已实现**（§7 字段/长度/尾随字节校验、5 字节头与 16 MiB 分帧 + 自动化测试；Android 首条 Host 消息经 `parseHostMessage` 严格校验）；Android 稳态入站仍为手写解析 | §7 全量校验 + 测试向量在 Android 稳态路径生效 | 审计 P2-6 |
+| CONFIG 布局协商 | Android 稳态仍按本地 `VERSION=3` 判断；旧 Host 不兼容 | §3.1：按协商版本/布局；不支持明确拒绝 | 审计 P2-6 |
 | 解码失败反馈 | configure 失败静默；onError 本地重建同一配置 | `ERROR` 反馈 + Host H.264 回退/终止（§8） | M5-009 |
 | HEVC 运行时回退 | 创建失败直接 BYE；运行失败仅请求关键帧 | 有界重建并尝试 H.264（§8） | M5-009 |
 | 编码器/采集/显示器失败 | 见 ARCHITECTURE §8.1，当前多处只记日志 | 检测→停流→清理→通知 GUI/Android；有界重试一次 | M5-008 |
-| 控制消息写队列 | 无界；断线清理等待 `writeQueue.sync` | 有界/合并，隔离慢客户端与阻塞写 | M5-008 |
+| 控制消息写队列 | 无界；CURSOR 不合并；client fd 无写超时；断线清理等待 `writeQueue.sync` | 有界/合并，隔离慢客户端与阻塞写 | 审计 P1-2 / P1-6，M5-008 |
 
-> 计划任务编号对应 `DEVELOPMENT_PLAN.md` 的 M5-007 / M5-008 / M5-009。
+> 计划任务编号对应 `DEVELOPMENT_PLAN.md` 的 M5-007D / M5-008 / M5-009 与 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md`。
 
 ---
 
@@ -433,4 +434,4 @@ V1 必须对每条入站消息实施以下校验；任一项不满足即视为�
 
 - 本文件是 JAndMac **线协议的唯一详细规范**；`SPEC.md §7` 保留需求级摘要并指向本文件；`README.md`、`docs/BUILDING.md` 中的协议段落仅为摘要，与本文冲突时以本文与 `SPEC.md` 为准。
 - 任何协议格式/兼容性变更必须：先更新本文件与测试向量、记录 ADR、同步 `SPEC.md` 与两端实现；不得静默改变线上行为（`AGENTS.md` Rule 8）。
-- 原 `35ae202` 代码注释中的 “Wire protocol v2” 漂移已在 M5-007B-02 修正为 v3；**连接层尚未启用 AUTH**，纯协议层（AUTH/ERROR 编解码、严格校验、分帧与测试向量）已在 M5-007B-02 实现并通过 Swift XCTest / Android JUnit4 自动化测试。
+- 原 `35ae202` 代码注释中的 “Wire protocol v2” 漂移已在 M5-007B-02 修正为 v3；AUTH/ERROR 编解码、严格校验、分帧与测试向量已在 M5-007B/C/D 三端实现并通过 Swift XCTest / Android JUnit4 自动化测试（301 用例），真机全链路验收仍待 M5-007D。

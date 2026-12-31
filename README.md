@@ -119,16 +119,16 @@ source scripts/env.sh                 # 补齐 JAVA_HOME / ANDROID_HOME / PATH
 
 | 方向 | 类型 | 载荷 | 说明 |
 | --- | --- | --- | --- |
-| 手机 → Mac | `HELLO 0x01` | `u16 version=3, u16 w, u16 h, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities` | `capabilities bit0 = cursor overlay`；v3 载荷固定 11 字节；v1/v2 仅 Host 侧 best-effort（v1 为 10 字节、v2 为 11 字节） |
-| 手机 → Mac | `AUTH 0x06` | `u8 method=1, u16 tokenLength=32, token[32]` | **V1 目标，尚未实现**；每会话随机 Token 认证，认证成功前无任何显示/采集/输入副作用 |
-| 手机 → Mac | `RESIZE 0x02`、`TOUCH 0x03`、`KEYFRAME_REQUEST 0x04`、`PING 0x05` | 见 `docs/PROTOCOL.md` | 已实现；V1 目标为严格字段/顺序校验 |
-| 手机 → Mac | `ERROR 0x07` | `u16 code, u16 messageLength, UTF-8 message` | **V1 目标，尚未实现**；解码失败等反馈 |
-| Mac → 手机 | `CONFIG 0x81` | `u8 codec, u16 w, u16 h, u8 fps, u16 displayWpt, u16 displayHpt, Annex-B 参数集` | v3 布局（V1 正式基线）；pt 尺寸用于手机端光标按桌面比例渲染；Android v3 必须按协商布局解析 CONFIG，不承诺兼容旧 Host |
+| 手机 → Mac | `HELLO 0x01` | `u16 version=3, u16 w, u16 h, u16 dpi, u8 maxFps, u8 codecMask, u8 capabilities` | `capabilities bit0 = cursor overlay`；v3 载荷固定 11 字节；V1 正式基线仅 v3（M5-007B-02 Q1 决策正式取消旧 v1/v2 兼容承诺） |
+| 手机 → Mac | `AUTH 0x06` | `u8 method=1, u16 tokenLength=32, token[32]` | **源码已实现（M5-007B/C/D，真机全链路验收待 M5-007D）**；每会话随机 Token 认证，认证成功前无任何显示/采集/输入副作用 |
+| 手机 → Mac | `RESIZE 0x02`、`TOUCH 0x03`、`KEYFRAME_REQUEST 0x04`、`PING 0x05` | 见 `docs/PROTOCOL.md` | 已实现；Host 连接层与双端协议层已接入 v3 严格校验，Android 稳态入站严格校验仍待审计 P2-6 |
+| 手机 → Mac | `ERROR 0x07` | `u16 code, u16 messageLength, UTF-8 message` | **源码已实现（编解码与认证/协议错误路径；解码失败反馈待 M5-009）** |
+| Mac → 手机 | `CONFIG 0x81` | `u8 codec, u16 w, u16 h, u8 fps, u16 displayWpt, u16 displayHpt, Annex-B 参数集` | v3 布局（V1 正式基线）；pt 尺寸用于手机端光标按桌面比例渲染；Android 须按协商布局解析 CONFIG（稳态协商解析仍待 P2-6），不承诺兼容旧 Host |
 | Mac → 手机 | `FRAME 0x82` | `u8 key, u64 ptsMicros, Annex-B access unit` | 最小模型；codec 由当前 CONFIG 决定，无逐帧 codec/sequence |
 | Mac → 手机 | `PONG 0x85`、`BYE 0x86`、`CURSOR 0x87` | 见 `docs/PROTOCOL.md` | `CURSOR` 为 x/y 视频矩形内 0..65535 归一化坐标；shape 0 = 深色箭头，1 = 浅色箭头 |
-| Mac → 手机 | `ERROR 0x83` | `u16 code, u16 messageLength, UTF-8 message` | **V1 目标，尚未实现**；认证/协议/编码/采集/显示器错误反馈 |
+| Mac → 手机 | `ERROR 0x83` | `u16 code, u16 messageLength, UTF-8 message` | **源码已实现（认证/协议/采集/显示器错误反馈）** |
 
-只有 `HELLO.version >= 2` 且 `capabilities & 1 != 0` 时 Host 才关闭视频光标并发送 `CURSOR`；否则仍走旧行为（光标合成进视频）。V1 正式基线为 v3；v1/v2 仅作为 Host 侧 best-effort 路径，需经测试向量验证后才可声称支持。`STYLUS` 延后 V2/M7，`QUALITY` 延后 V1.5/M6。光标位图提取自系统 `NSCursor.arrow`，安卓端按 CONFIG 的 pt 尺寸渲染，1:1 全屏时与 Mac 逐像素同大；详见 `docs/BUILDING.md` §5.2。
+V1 正式基线为 v3 且 `capabilities & 1 != 0`，Host 关闭视频光标并发送 `CURSOR`；由 Q1 决策正式取消旧 Android v1/v2 best-effort 兼容承诺，不存在未认证降级通道。`STYLUS` 延后 V2/M7，`QUALITY` 延后 V1.5/M6。光标位图提取自系统 `NSCursor.arrow`，安卓端按 CONFIG 的 pt 尺寸渲染，1:1 全屏时与 Mac 逐像素同大；详见 `docs/BUILDING.md` §5.2。
 
 ## 验证状态与已知限制
 
@@ -145,7 +145,8 @@ source scripts/env.sh                 # 补齐 JAVA_HOME / ANDROID_HOME / PATH
 **尚未验证 / 待重测：**
 
 - 鼠标拖影的长时间人工观察、旋转/折叠等 RESIZE 场景、扩展 / 镜像切换与多显示器重排。
-- 当前 V1 目标项：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量、HEVC→H.264 创建/运行时回退、Android 解码失败反馈、会话状态机/异常恢复、Android 最小状态 UI。详见 `docs/ARCHITECTURE.md` §11 与 `DEVELOPMENT_PLAN.md` M5-007～M5-010。
+- 已实现源码但待真机全链路验收（M5-007D / M5-010）：USB Token + `AUTH`、`ERROR`、严格协议校验与测试向量（自动化基线：Host 89/89、GUI 127/127、Android 85/85，2026-12-31）。仅 OPD2413 上 `push → 删除 Token → ACK → 清理` 单项有记录，重连场景 A–H 与日志无明文 Token 扫描仍待执行。
+- 待实施 V1 项：HEVC→H.264 创建/运行时回退与 Android 解码失败反馈（M5-009）、会话状态机/异常恢复与 Android 最小状态 UI（M5-008）、审计 P1-2/P1-6 有界队列与写超时、P1-3/P1-4 坐标代际、P1-5 Surface 重建光标、P2-1 虚拟屏刷新率 60Hz 硬编码、P2-6 Android 稳态严格校验。详见 `docs/architecture/CURSOR_INPUT_FPS_AUDIT.md` 与 `DEVELOPMENT_PLAN.md` M5-007D～M5-010。
 - 按 `docs/BUILDING.md` 中的真机验证清单与 V1 平台基线继续确认。
 
 其他限制：

@@ -1,10 +1,10 @@
 # M5-007A：协议实现设计冻结（AUTH / Token / ERROR / 重连）
 
-**状态：** 设计冻结，最终审核修订完成，待人工审核（M5-007A 仅设计，不修改源码、构建配置或协议头）  
-**日期：** 2026-12-30  
+**状态：** 设计冻结（2026-12-30 设计快照）；其推荐实现决策已由 M5-007B/C/D 落地于 Git `main` `f77cced`，自动化测试通过，真机场景 A–H 验收仍待 M5-007D（Q2/Q3 仍待人工决策/实机证据）。本文件为设计阶段记录，本文第 1 节代码事实与【待 M5-007B/C 实现】标注保留为历史基线，**当前实现状态以 `docs/PROTOCOL.md`、`docs/ARCHITECTURE.md`、`docs/PROTOCOL-TEST-VECTORS.md` 与 `DEVELOPMENT_PLAN.md` 为准**。
+**日期：** 2026-12-30
 **文档基线：** Git `main` `cfd8cdde3009ae61efa27d29388ed39b3ad3fe87`（在 `b622b668` 基础上完成首次冻结，后续审核修订仅改文档）  
 **依据：** `docs/adr/0001-v1-technical-baseline.md`、`docs/PROTOCOL.md`、`docs/ARCHITECTURE.md`、`docs/PROTOCOL-TEST-VECTORS.md`、`SPEC.md`、`DEVELOPMENT_PLAN.md`、`AGENTS.md`  
-**实测源码基线：** `35ae202` 导入并在 `b622b668` 仅同步文档；本文第 1 节列出实际代码事实，设计与代码不符处均标为【待 M5-007B/C 实现】  
+**设计阶段实测源码基线：** `35ae202` 导入并在 `b622b668` 仅同步文档；本文第 1 节列出该时点的实际代码事实，设计与代码不符处均标为【待 M5-007B/C 实现】（当前代码基线为 `f77cced`）
 **审核修订记录：** ① 修正 T-08 交错超时/断开的失败计数预期；② 明确 `AUTH_OK` 仅为 Host stdout 内部状态行、非网络消息，并修正 T-01 时序；③ 区分 `AUTHENTICATED` 与 `SESSION_ONLINE`，GUI `.running` 仅在会话真正在线后设置；④ 补齐 `AUTH_IN_PROGRESS` 的后续连接行为；⑤ 明确物理 USB 拔插约 3s 设备丢失检测与 Host 10s 虚拟显示器宽限的适用范围，是否统一为 10s 列为 Q2 待决策；⑥ 修正 GUI `Delivered` 状态 `AUTH_IN_PROGRESS` 冲突并补齐 `AUTH_RETRY_EXHAUSTED` 内部通知闭环（复用 ADB ack 通道）；⑦ 统一 `AUTH_IN_PROGRESS` 计数定义（首次计入、3 次响应上限、2 次 1s 退避、第 3 次响应耗尽）并补齐 generation / attempt 生命周期与预算规则
 
 ---
@@ -490,7 +490,7 @@ GUI: 仅记录状态；若 30s TTL 到期 → 按场景 G 失败；若宽限期�
 
 | # | 问题 | 当前冻结处理 | 需人工决策 / 验证 |
 |---|---|---|---|
-| Q1 | **新决策待审核**：AUTH 超时与 AUTH 前断开不计失败次数；新增 `TokenTTL=30s`、`TokenDeliveryTimeout=10s`；`AUTH_IN_PROGRESS` 同一 Token 最多 3 次响应（首次尝试计入、2 次 1s 退避，第 3 次响应即耗尽，§3.5） | 作为 M5-007A 推荐决策写入本文；均属 M0-004 明确留待 M5-007 的开放项，未修改已确认决策；本次仅澄清计数语义，不改变“3 次拒绝耗尽”的原意图 | 审核确认后方可进入 M5-007B |
+| Q1 | **新决策已由 M5-007B/C/D 落地**：AUTH 超时与 AUTH 前断开不计失败次数；新增 `TokenTTL=30s`、`TokenDeliveryTimeout=10s`；`AUTH_IN_PROGRESS` 同一 Token 最多 3 次响应（首次尝试计入、2 次 1s 退避，第 3 次响应即耗尽，§3.5） | 作为 M5-007A 推荐决策写入本文；均属 M0-004 明确留待 M5-007 的开放项，未修改已确认决策；本次仅澄清计数语义，不改变“3 次拒绝耗尽”的原意图 | 已实施并通过自动化测试；Q2/Q3 仍待人工决策/真机证据 |
 | Q2 | **USB 10s 宽限适用范围（需项目负责人决策）**：物理 USB 拔插后 GUI 约 3s 检测并结束会话（`AppState.applyScan` 1.5s×2≈3s 现有行为），而 Host 已认证 TCP 断开后保留 10s 虚拟显示器宽限 | **不修改现有 GUI 设备丢失检测行为**：物理拔插（`adb devices` 丢失 `activeSerial`）约 3s 停止、销毁显示器、必须新 Token；反向通道瞬断但设备仍在线时才使用 Host 10s 宽限。两者分属 ADB 设备在线性检测与 TCP 会话宽限，适用条件不同，物理拔插不等待 10s（见 §6-A） | 是否让物理 USB 拔插也等待完整 10s（属 GUI 设备丢失检测行为变更，不得擅自改变 M0-003 已确认决策） |
 | Q3 | `/sdcard/Android/data/dev.jandmac/files/` 在 OPD2413（Android 16）上 `adb push`、应用读删、ack 文件 `adb shell cat/rm` 权限 | 采用 `ARCHITECTURE.md` §6.3 既有目录方案 + ack 文件 | M5-007C/D 真机验证；若 `adb shell` 无法读写 ack，需人工选择替代确认方式（不新增 IPC 框架） |
 | Q4 | 未认证连接的轻度 DoS（占用 5s 认证槽、拒绝并发可达 5s 延迟） | 单认证槽 + 5s 超时 + 30s TTL + RejectOnly 上限；不加全局速率限制 | 视 M5-008/M5-010 真机表现决定是否增加简单速率限制 |
@@ -522,22 +522,22 @@ GUI: 仅记录状态；若 30s TTL 到期 → 按场景 G 失败；若宽限期�
 ## 12. 后续实现依赖关系（M5-007B / C / D）
 
 ```text
-M5-007A（本文：设计冻结，待人工审核）
+M5-007A（本文：2026-12-30 设计冻结；B/C/D 源码已落地于 f77cced，真机验收待 M5-007D）
         │
-        ├──> M5-007B：协议层与 AUTH 核心（不依赖交付编排）
+        ├──> M5-007B：协议层与 AUTH 核心（DONE，源码与自动化测试通过）
         │      · Swift/Kotlin 严格校验 + AUTH/ERROR 编解码 + 测试向量自动化
         │      · Host AuthGate / TokenEntry / RejectOnly / 认证槽 / 5s 超时 / stdout 状态行
         │      · Android AUTH 首发、ERROR 解析、CONFIG 布局协商、认证阶段 5s 读超时
         │      · 单元测试 T-01..T-11、T-16..T-19、T-22、T-23 的 Host 状态行部分（纯协议/内存，不碰真实显示器）
         │
-        ├──> M5-007C：Token 安全交付与三端编排（依赖 B 的状态行与 Token 状态 API）
+        ├──> M5-007C：Token 安全交付与三端编排（DONE，源码与自动化测试通过）
         │      · GUI CSPRNG + stdin 管道（HostProcess）+ `DELIVERED/INVALIDATE`
         │      · GUI 0600 临时文件 + adb push + ack 轮询 + 10s 交付超时 + 有界重发
         │      · Android onCreate Token 读取/删除/ack + 内存清零
         │      · Android `AUTH_RETRY_EXHAUSTED` 内部事件与文件通知 + GUI 代际去重与门控重发（§3.5）
         │      · GUI `GuiAuthState` 与 `AppPhase` 集成、场景 A–H 编排
         │
-        └──> M5-007D：协议集成与 OPD2413 真机验收（依赖 B + C）
+        └──> M5-007D：协议集成与 OPD2413 真机验收（源码 DONE，真机场景 A–H 待验收）
                · 主机回环集成测试 + 真机场景 A–H、O1–O11/N1–N24、日志 Token 扫描
                · T-20/T-24/T-25 并发与耗尽通知闭环测试
                · 更新 PROTOCOL.md / ARCHITECTURE.md / TEST-VECTORS.md 状态标记
@@ -546,4 +546,4 @@ M5-007A（本文：设计冻结，待人工审核）
                        └──> M5-009：HEVC→H.264 回退、解码失败反馈、基础能力校验
 ```
 
-**依赖约束：** M5-007B 不得把 `AUTH_OK` 实现为 TCP 网络消息（它只是 Host stdout 内部状态行）；M5-007B/C 不得以 `AUTH_OK` 设置 GUI `.running`，只有 `SESSION_ONLINE`（`HELLO` 成功且流启动成功）且 `isCurrent(attempt)` 有效时才能进入 `.running`；M5-007C 不得绕过 Host 的 `Delivered` 门，也不得修改现有 GUI USB 设备丢失检测阈值（Q2 待决策）；M5-007D 完成前不得在发布说明中声称 AUTH/ERROR/严格校验已实现。M5-007A 最终审核修订完成后停止，等待人工审核确认，不自动进入 M5-007B。
+**依赖约束（设计记录，现行实现约束以 `docs/PROTOCOL.md` / `docs/ARCHITECTURE.md` 为准）：** M5-007B 不得把 `AUTH_OK` 实现为 TCP 网络消息（它只是 Host stdout 内部状态行）；M5-007B/C 不得以 `AUTH_OK` 设置 GUI `.running`，只有 `SESSION_ONLINE`（`HELLO` 成功且流启动成功）且 `isCurrent(attempt)` 有效时才能进入 `.running`；M5-007C 不得绕过 Host 的 `Delivered` 门，也不得修改现有 GUI USB 设备丢失检测阈值（Q2 待决策）；M5-007D 真机验收完成前不得在发布说明中声称 V1 认证已通过平台验收。
